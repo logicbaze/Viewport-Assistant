@@ -1,4 +1,4 @@
-# Codex for Blender 1.0
+# Codex for Blender 1.1
 
 Send prompts from Blender's **N sidebar → Codex**. Replies stream into the panel.
 Codex can inspect the scene, propose Python actions, and use AI Scene Director or
@@ -7,13 +7,22 @@ Editor so action review and the full conversation remain inside Blender.
 
 ## Install and use
 
-1. Install `codex-for-blender-1.0.0.zip` via Preferences → Add-ons → Install from
+1. Install `codex-for-blender-1.1.0.zip` via Preferences → Add-ons → Install from
    Disk, then enable **Codex for Blender**.
 2. Install the official Codex CLI and sign in with `codex login` using ChatGPT.
    In the add-on preferences, set the **Codex executable** and **Workspace**.
    The executable should be the `codex` file, not the Node or Python executable.
 3. Open the 3D viewport sidebar (`N`) → **Codex** and click **Connect to Codex**.
    Type a prompt or paste one with **Paste**, then click **Send Prompt**.
+   The prompt editor shows eight lines and supports multiline text on Blender
+   5.2.1. Older versions without the native textbox use a larger single-line field.
+   While a task runs, the button becomes **Send Adjustment**. Follow-ups are
+   delivered into that same running task, using Codex's `turn/steer` API. You can
+   send more than one adjustment. If an older scene action is awaiting review,
+   sending an adjustment withdraws it so Codex can propose a revised action.
+   Revised actions require review for the remainder of that turn, including
+   when automatic actions had been enabled. An unsuccessful delivery restores
+   the adjustment if the editor is empty and preserves any newer draft.
 4. A scene action waits for **Apply** or **Decline**. **Review Python** opens the
    proposed code in Blender's Text Editor. Applied actions support Blender Undo;
    Python/file/external effects are not guaranteed to be undoable. Leave **Auto

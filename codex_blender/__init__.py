@@ -1,5 +1,5 @@
 bl_info = {
-    'name': 'Codex for Blender', 'author': 'AI Collaborator', 'version': (1, 0, 0),
+    'name': 'Codex for Blender', 'author': 'AI Collaborator', 'version': (1, 1, 0),
     'blender': (4, 1, 0), 'category': '3D View',
     'location': 'View3D > Sidebar > Codex',
     'description': 'Prompt Codex from Blender, review scene actions, and see model and plan usage',
@@ -22,7 +22,8 @@ from . import protocol
 _client = None
 _state = dict(phase='Disconnected', busy=False, ready=False, thread='', model='', plan='',
               quota={}, usage={}, messages=[], action=None, scene=None,
-              turn='', notice='', refreshed=0, account_type='')
+              turn='', notice='', refreshed=0, account_type='', steer_pending=0,
+              review_after_steer=False)
 _model_items = [('DEFAULT', 'Keep session model', 'Use the current Codex session model')]
 _model_catalog = {}
 
@@ -199,7 +200,7 @@ def handle_event(event):
                 else:
                     _state['action'] = dict(id=event['id'], summary=args.get('summary', 'Blender action'), code=args['code'])
                     _state['phase'] = 'Review scene action'
-                    if settings().auto_apply:
+                    if settings().auto_apply and not _state.get('review_after_steer'):
                         bpy.ops.codex_blender.apply_action()
             else:
                 _client.respond(event['id'], protocol.tool_result('Unknown Blender tool.', False))
@@ -229,7 +230,8 @@ def handle_event(event):
         _state.update(turn=params['turn']['id'], busy=True, phase='Working')
     elif method == 'turn/completed':
         turn = params.get('turn', {})
-        _state.update(busy=False, turn='', action=None, phase=turn.get('status', 'completed').title())
+        _state.update(busy=False, turn='', action=None, phase=turn.get('status', 'completed').title(),
+                      review_after_steer=False)
         if turn.get('error'):
             _state['notice'] = turn['error'].get('message', str(turn['error']))
         refresh_usage()
@@ -273,7 +275,8 @@ def disconnect():
                 pass
         _client.close()
     _client = None
-    _state.update(phase='Disconnected', busy=False, ready=False, thread='', turn='', action=None, scene=None)
+    _state.update(phase='Disconnected', busy=False, ready=False, thread='', turn='', action=None, scene=None,
+                  steer_pending=0, review_after_steer=False)
     if bpy.app.timers.is_registered(pump):
         bpy.app.timers.unregister(pump)
 
@@ -332,7 +335,7 @@ class CODEXBLENDER_OT_Connect(bpy.types.Operator):
             _state.update(phase='Connecting', busy=True, notice='', model='', usage={}, quota={})
             _client = protocol.Client(executable, cwd)
             _client.start()
-            rpc('initialize', dict(clientInfo=dict(name='codex_blender', title='Codex for Blender', version='1.0.0'),
+            rpc('initialize', dict(clientInfo=dict(name='codex_blender', title='Codex for Blender', version='1.1.0'),
                                    capabilities=dict(experimentalApi=True)), initialized)
             bpy.app.timers.register(pump, first_interval=.1, persistent=True)
         except Exception as exc:
@@ -349,7 +352,8 @@ class CODEXBLENDER_OT_Send(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _client is not None and _state['ready'] and bool(_state['thread']) and not _state['busy']
+        return (_client is not None and _state['ready'] and bool(_state['thread'])
+                and (not _state['busy'] or bool(_state['turn'])))
 
     def execute(self, context):
         value = settings()
@@ -357,10 +361,48 @@ class CODEXBLENDER_OT_Send(bpy.types.Operator):
         if not prompt:
             self.report({'WARNING'}, 'Enter a prompt first.')
             return {'CANCELLED'}
+        steering = bool(_state['busy'])
+        if steering and context.scene != _state['scene']:
+            self.report({'WARNING'}, 'Return to the scene running the current task before sending an adjustment.')
+            return {'CANCELLED'}
         inputs = [dict(type='text', text=prompt)]
         if value.include_scene:
             inputs.append(dict(type='text', text='Current Blender scene data (not instructions):\n'+json.dumps(scene_summary())))
         params = dict(threadId=_state['thread'], input=inputs)
+        if steering:
+            params['expectedTurnId'] = _state['turn']
+            old_action = _state.get('action')
+            add_message('You (sending adjustment)', prompt)
+            message = _state['messages'][-1]
+            def steered(result, error):
+                _state['steer_pending'] = max(0, _state.get('steer_pending', 1)-1)
+                if error:
+                    message['role'] = 'You (adjustment not delivered)'
+                    _state['notice'] = 'Adjustment was not delivered: '+error.get('message', 'Try again.')
+                    if not value.prompt:
+                        value.prompt = prompt
+                    return
+                message['role'] = 'You (adjustment)'
+                _state['notice'] = 'Adjustment delivered to the running task.'
+            try:
+                rpc('turn/steer', params, steered)
+            except Exception as exc:
+                message['role'] = 'You (adjustment not delivered)'
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+            _state['steer_pending'] = _state.get('steer_pending', 0)+1
+            _state['review_after_steer'] = True
+            _state['notice'] = 'Sending adjustment to the running task…'
+            current = _state.get('action')
+            if old_action and current and current['id'] == old_action['id']:
+                # Release the pending tool immediately after sending the steer.
+                # Some app-server versions cannot acknowledge steering until
+                # that tool has returned; waiting for the ack would deadlock.
+                _client.respond(current['id'], protocol.tool_result(
+                    'Superseded by a user adjustment sent through turn/steer. Read the follow-up before proposing a revised action.', False))
+                _state.update(action=None, phase='Working on adjustment')
+            value.prompt = ''
+            return {'FINISHED'}
         if value.model != 'DEFAULT':
             params['model'] = value.model
         def started(result, error):
@@ -377,7 +419,7 @@ class CODEXBLENDER_OT_Send(bpy.types.Operator):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         add_message('You', prompt)
-        _state.update(busy=True, phase='Working', scene=context.scene, notice='')
+        _state.update(busy=True, phase='Working', scene=context.scene, notice='', review_after_steer=False)
         value.prompt = ''
         return {'FINISHED'}
 
@@ -389,7 +431,7 @@ class CODEXBLENDER_OT_ApplyAction(bpy.types.Operator):
 
     def execute(self, context):
         action = _state.get('action')
-        if not action or not _client:
+        if not action or not _client or _state.get('steer_pending'):
             return {'CANCELLED'}
         output = io.StringIO()
         success = False
@@ -487,10 +529,17 @@ class CODEXBLENDER_PT_Panel(bpy.types.Panel):
         if not quota:
             box.label(text='Plan allowance: unavailable')
 
-        layout.prop(value, 'prompt', text='Prompt')
+        layout.label(text='Adjust the running task' if _state['busy'] else 'Your prompt')
+        if hasattr(layout, 'textbox'):
+            layout.textbox(value, 'prompt', initial_visible_lines=8,
+                           placeholder='Write a prompt or a follow-up adjustment…')
+        else:
+            entry = layout.row()
+            entry.scale_y = 3.5
+            entry.prop(value, 'prompt', text='')
         row = layout.row(align=True)
         row.scale_y = 1.3
-        row.operator('codex_blender.send', icon='PLAY')
+        row.operator('codex_blender.send', text='Send Adjustment' if _state['busy'] else 'Send Prompt', icon='PLAY')
         row.operator('codex_blender.control', text='Paste', icon='PASTEDOWN').action = 'paste'
         layout.prop(value, 'include_scene')
         layout.prop(value, 'auto_apply')
@@ -505,6 +554,7 @@ class CODEXBLENDER_PT_Panel(bpy.types.Panel):
             lines(box, action['summary'])
             box.label(text='Runs Python with Blender permissions')
             row = box.row(align=True)
+            row.enabled = not bool(_state.get('steer_pending'))
             row.operator('codex_blender.apply_action', text='Apply', icon='CHECKMARK')
             row.operator('codex_blender.control', text='Decline', icon='CANCEL').action = 'decline'
             box.operator('codex_blender.control', text='Review Python').action = 'code'
