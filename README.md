@@ -30,6 +30,13 @@ python3 tests/package_smoke.py dist/viewport-assistant-2.2.1.zip
 
 Use the full path to the Blender executable if `blender` is outside your shell’s PATH. The tests above use local fixtures. The separate `assistant_integration.py` and `assistant_files_integration.py` scripts make live provider requests and require a signed-in account.
 
+Before sharing a release, these Gitleaks commands scan the full Git history and the contents of the built ZIP locally. Findings are redacted in the terminal.
+
+```sh
+gitleaks git --log-opts="--all --full-history" --redact=100 .
+gitleaks dir --max-archive-depth 3 --redact=100 dist
+```
+
 The Git tags from `v1.0.0` through `v2.2.0` reconstruct the saved release archives. Version 1.x was called *Codex for Blender*. Version 2.0 added Claude Code, 2.1 added interactive questions and usage reporting, and 2.2 added Codex file attachments. The current release keeps the `blender_assistant` module ID so Blender can reuse existing 2.x preferences.
 
 ## License

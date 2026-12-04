@@ -3,3 +3,17 @@
 __pycache__/
 *.py[cod]
 .DS_Store
+
+# Local credentials, provider sessions and logs
+.env
+.env.*
+!.env.example
+.codex/
+.claude/.credentials.json
+.claude/settings.local.json
+.claude.json
+*.key
+*.pem
+*.p12
+*.pfx
+*.log
