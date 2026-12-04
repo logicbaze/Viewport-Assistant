@@ -1,4 +1,4 @@
-# Blender Assistant 2.2
+# Viewport Assistant
 
 A Blender sidebar for **Codex** and **Claude Code**, using their locally installed
 CLI clients and existing sign-ins. Inference runs on the selected provider's
@@ -65,10 +65,14 @@ that counter.
 
 ## Install
 
-Install `blender-assistant-2.2.0.zip` using Preferences → Add-ons → Install from
-Disk. Enable **Blender Assistant**. This replaces **Codex for Blender**; migration
-on this Mac preserves its Codex conversation ID, prompt settings, and transcript.
-The legacy add-on files remain available but the old add-on is disabled.
+Build the installable ZIP with `python3 build_assistant_addon.py` from the
+repository root. In Blender, choose **Preferences → Add-ons → Install from
+Disk**, select the ZIP from `dist/`, and enable **Viewport Assistant**.
+Users upgrading from Blender Assistant 2.x keep the same module and preferences.
+To migrate an active Codex for Blender 1.x installation, install the new ZIP,
+leave the new add-on disabled, and run `tools/migrate_codex_settings.py` from
+Blender’s Text Editor. It transfers the Codex conversation ID, draft, display
+settings, and in-memory transcript.
 
 In add-on preferences set:
 
@@ -100,19 +104,25 @@ the installed Claude CLI; no permission-bypass flag is used.
 
 ## Development and verification
 
-Build with `python3 blender_addon/build_assistant_addon.py`. The ZIP contains only
-the add-on source and guide, not either provider CLI or the SDK environment.
+The installable ZIP contains the add-on source, this guide, and the GPL license.
 Factory Blender tests cover reviewed/declined actions, scene-switch protection,
 provider isolation, mid-task adjustments, UI method compatibility and cleanup.
 Live integration tests run on an isolated factory cube and leave the user's open
 scene untouched.
 
-Verified on Blender 5.2.1 LTS with Codex CLI 0.162.1 and Claude Code 2.1.303
-using Claude Agent SDK 0.2.168. Both providers passed live streaming, reviewed
+The original 2.2 release was verified on Blender 5.2.1 LTS with Codex CLI
+0.162.1 and Claude Code 2.1.303 using Claude Agent SDK 0.2.168. Both providers
+passed live streaming, reviewed
 scene edits, real token reporting and mid-task adjustments. Claude additionally
 passed conversation resume after reconnect and stopping a pending action without
 applying it.
 
-References: [Codex App Server](https://learn.chatgpt.com/docs/app-server),
+See [Codex App Server](https://developers.openai.com/codex/app-server/),
 [Claude Agent SDK custom tools](https://code.claude.com/docs/en/agent-sdk/custom-tools),
 [Claude Code CLI](https://code.claude.com/docs/en/cli-reference).
+
+## License
+
+This add-on is distributed under the GNU General Public License, version 3 or
+any later version (`GPL-3.0-or-later`). The full license is included with the
+source and in the installable ZIP.
