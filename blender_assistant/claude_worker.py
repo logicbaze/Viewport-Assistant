@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Agent SDK bridge for Blender Assistant.
+"""Claude Agent SDK bridge for Viewport Assistant.
 
 The process speaks the small newline-delimited JSON RPC dialect used by the
 add-on.  Claude itself only receives two in-process MCP tools.  Their work is

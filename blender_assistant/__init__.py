@@ -1,5 +1,5 @@
 bl_info = {
-    'name': 'Blender Assistant', 'author': 'AI Collaborator', 'version': (2, 2, 0),
+    'name': 'Viewport Assistant', 'author': 'AI Collaborator', 'version': (2, 2, 1),
     'blender': (4, 1, 0), 'category': '3D View',
     'location': 'View3D > Sidebar > Assistant',
     'description': 'Use Codex or Claude Code from Blender with streaming replies and reviewed scene actions',
@@ -612,7 +612,7 @@ class BLENDERASSISTANT_OT_Connect(bpy.types.Operator):
             else:
                 _client = protocol.Client(executable, cwd)
             _client.start()
-            rpc('initialize', dict(clientInfo=dict(name='blender_assistant', title='Blender Assistant', version='2.2.0'),
+            rpc('initialize', dict(clientInfo=dict(name='blender_assistant', title=bl_info['name'], version='.'.join(map(str, bl_info['version']))),
                                    capabilities=dict(experimentalApi=True)), initialized)
             bpy.app.timers.register(pump, first_interval=.1, persistent=True)
         except Exception as exc:
@@ -766,7 +766,7 @@ class BLENDERASSISTANT_OT_ApplyAction(bpy.types.Operator):
                 raise RuntimeError('The active scene changed. Return to the scene that sent the prompt.')
             namespace = dict(bpy=bpy, read_attached_file=read_attached_file, __name__='__blender_assistant_action__')
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                exec(compile(action['code'], '<Blender Assistant action>', 'exec'), namespace)
+                exec(compile(action['code'], '<Viewport Assistant action>', 'exec'), namespace)
             context.view_layer.update()
             success = True
         except Exception:
@@ -884,7 +884,7 @@ def lines(layout, text, width=None):
 
 
 class BLENDERASSISTANT_PT_Panel(bpy.types.Panel):
-    bl_label = 'Blender Assistant'
+    bl_label = 'Viewport Assistant'
     bl_idname = 'BLENDERASSISTANT_PT_panel'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -1027,7 +1027,7 @@ class BLENDERASSISTANT_PT_Panel(bpy.types.Panel):
 
 
 class BLENDERASSISTANT_PT_TextPanel(bpy.types.Panel):
-    bl_label = 'Blender Assistant'
+    bl_label = 'Viewport Assistant'
     bl_idname = 'BLENDERASSISTANT_PT_text_panel'
     bl_space_type = 'TEXT_EDITOR'
     bl_region_type = 'UI'
