@@ -1,5 +1,5 @@
 bl_info = {
-    'name': 'Blender Assistant', 'author': 'AI Collaborator', 'version': (2, 1, 0),
+    'name': 'Blender Assistant', 'author': 'AI Collaborator', 'version': (2, 2, 0),
     'blender': (4, 1, 0), 'category': '3D View',
     'location': 'View3D > Sidebar > Assistant',
     'description': 'Use Codex or Claude Code from Blender with streaming replies and reviewed scene actions',
@@ -9,7 +9,10 @@ import contextlib
 from datetime import datetime
 import io
 import json
+import mimetypes
+import os
 from pathlib import Path
+import re
 import shutil
 import textwrap
 import time
@@ -18,16 +21,25 @@ import traceback
 import bpy
 from bpy.app.handlers import persistent
 from . import protocol
+from . import attachments
 
 _client = None
 _state = dict(phase='Disconnected', busy=False, ready=False, thread='', model='', plan='',
               quota={}, usage={}, messages=[], action=None, scene=None,
               turn='', notice='', refreshed=0, account_type='', steer_pending=0,
               review_after_steer=False, provider='CODEX', question=None, activity='',
-              turn_started=0)
+              turn_started=0, attachments=[])
 _model_items = [('DEFAULT', 'Keep session model', 'Use the current assistant session model')]
 _model_catalog = {}
 _histories = {'CODEX': [], 'CLAUDE': []}
+_file_records = {}
+
+
+def read_attached_file(attachment_id, offset_bytes=0, max_bytes=16384, format='text'):
+    """Available in reviewed Python too, for conversations created before the file tool."""
+    records = _file_records.get((_state['provider'], _state['thread']), [])
+    return attachments.read_attachment(records, dict(attachment_id=attachment_id,
+        offset_bytes=offset_bytes, max_bytes=max_bytes, format=format))
 
 
 def provider_name():
@@ -56,7 +68,7 @@ def provider_changed(self, context):
     _histories[_state['provider']] = _state['messages']
     disconnect()
     _state.update(provider=self.provider, messages=_histories[self.provider], model='', plan='',
-                  quota={}, usage={}, notice='Click Connect to use '+provider_name()+'.')
+                  quota={}, usage={}, attachments=[], notice='Click Connect to use '+provider_name()+'.')
     self.model = 'DEFAULT'
     _model_catalog.clear()
     _model_items = [('DEFAULT', 'Keep session model', 'Use the current assistant session model')]
@@ -90,6 +102,21 @@ def add_message(role, text, item=None):
         del messages[:len(messages)-100]
 
 
+NARRATION_TEXT = 'Narration Cue Sheet'
+
+
+def narration():
+    """The blend's voiceover timing (a JSON Text block), shared by every scene."""
+    text = bpy.data.texts.get(NARRATION_TEXT)
+    if not text:
+        return None
+    try:
+        value = json.loads(text.as_string())
+    except ValueError:
+        return {'error': NARRATION_TEXT+' is not valid JSON; fix it so cuts can follow the voiceover.'}
+    return value if isinstance(value, dict) else None
+
+
 def scene_summary():
     scene = bpy.context.scene
     objects = []
@@ -109,7 +136,62 @@ def scene_summary():
                                  if name in {'ai_scene_director', 'modal_cloud_render'}])
     if hasattr(scene, 'ai_director'):
         value['ai_director'] = dict(stage=scene.ai_director.current_scene_index, style=scene.ai_director.visual_style)
+    value['markers'] = sorted(([marker.frame, marker.name, marker.camera.name if marker.camera else None]
+                               for marker in scene.timeline_markers), key=lambda row: row[:2])[:60]
+    cues = narration()
+    if cues:
+        value['narration'] = cues
     return value
+
+
+MAX_ATTACHMENTS = 20
+# A whitespace-separated prompt token: optional @, then a quoted string or a run
+# with backslash escapes, as Claude Code accepts @mentions and dropped paths.
+PATH_TOKEN = re.compile(r'''(?<!\S)(@)?(?:(["'])(.+?)\2|((?:[^\s\\"']|\\.)+))''')
+FILE_ICONS = {'image': 'FILE_IMAGE', 'audio': 'FILE_SOUND', 'video': 'FILE_MOVIE', 'text': 'FILE_TEXT'}
+
+
+def workspace():
+    value = prefs()
+    return Path(bpy.path.abspath(value.workspace)).expanduser() if value else Path.home()
+
+
+def prompt_files(prompt, base, mentions_only=False):
+    """Existing files named in a prompt by @mention or absolute/home path."""
+    found = []
+    for match in PATH_TOKEN.finditer(prompt):
+        mention, token = match.group(1), match.group(3) or match.group(4) or ''
+        if mentions_only and not mention:
+            continue
+        token = re.sub(r'\\(.)', r'\1', token)
+        if not mention and not token.startswith(('/', '~/')):
+            continue
+        for candidate in (token, token.rstrip('.,;:!?)')):
+            path = Path(candidate).expanduser()
+            path = path if path.is_absolute() else Path(base)/path
+            if path.is_file():
+                found.append(str(path.resolve()))
+                break
+    return found
+
+
+def attach(paths):
+    """Queue files for the next message; returns how many were added."""
+    queued = _state['attachments']
+    added = 0
+    for path in paths:
+        path = str(Path(path).expanduser().resolve())
+        if os.path.isfile(path) and path not in queued and len(queued) < MAX_ATTACHMENTS:
+            queued.append(path)
+            added += 1
+    return added
+
+
+def file_icon(path):
+    if path.lower().endswith('.blend'):
+        return 'FILE_BLEND'
+    kind = (mimetypes.guess_type(path)[0] or '').split('/')[0]
+    return FILE_ICONS.get(kind, 'FILE')
 
 
 def fail(error):
@@ -246,7 +328,7 @@ def open_thread(new=False):
         params.update(threadId=saved, excludeTurns=True)
         rpc('thread/resume', params, thread_resumed)
     else:
-        params['dynamicTools'] = protocol.TOOLS
+        params['dynamicTools'] = protocol.CODEX_TOOLS if _state['provider'] == 'CODEX' else protocol.TOOLS
         rpc('thread/start', params, thread_ready)
 
 
@@ -284,6 +366,14 @@ def handle_event(event):
                 _client.respond(event['id'], protocol.tool_result('Wrong conversation.', False))
             elif params.get('tool') == 'blender_scene':
                 _client.respond(event['id'], protocol.tool_result(json.dumps(scene_summary())))
+            elif params.get('tool') == 'blender_read_attachment' and _state['provider'] == 'CODEX':
+                try:
+                    output = attachments.read_attachment(
+                        _file_records.get(('CODEX', _state['thread']), []), params.get('arguments') or {})
+                    _client.respond(event['id'], dict(contentItems=[dict(type='inputText', text=output)],
+                                                     success=bool(json.loads(output).get('ok'))))
+                except (ValueError, OSError) as exc:
+                    _client.respond(event['id'], protocol.tool_result(str(exc), False))
             elif params.get('tool') == 'blender_python':
                 args = params.get('arguments') or {}
                 if not isinstance(args, dict) or not isinstance(args.get('code'), str) or len(args['code']) > 100000:
@@ -394,6 +484,8 @@ def disconnect():
 @persistent
 def stop_for_load(_):
     disconnect()
+    settings().attachments.clear()
+    _file_records.clear()
 
 
 def models(self, context):
@@ -419,12 +511,70 @@ class BLENDERASSISTANT_Preferences(bpy.types.AddonPreferences):
         self.layout.label(text='Local CLI clients connect to their providers for inference.')
 
 
+class BLENDERASSISTANT_Attachment(bpy.types.PropertyGroup):
+    filepath: bpy.props.StringProperty(name='File', subtype='FILE_PATH')
+    kind: bpy.props.EnumProperty(name='Send as', items=[
+        ('AUTO', 'Auto', 'Send images visually; include text previews or binary file references'),
+        ('IMAGE', 'Image', 'Send using the installed Codex image decoder'),
+        ('FILE', 'File reference', 'Send a read-only local file reference and any text preview')], default='AUTO')
+
+
+class BLENDERASSISTANT_OT_CodexAttach(bpy.types.Operator):
+    bl_idname = 'blender_assistant.codex_attach'
+    bl_label = 'Attach Files'
+    bl_description = 'Attach one or more files of any type to the next Codex prompt or adjustment'
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    directory: bpy.props.StringProperty(subtype='DIR_PATH')
+    files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement)
+    filter_glob: bpy.props.StringProperty(default='*', options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        return _state['provider'] == 'CODEX'
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        picked = [Path(self.directory)/item.name for item in self.files] if self.files else [Path(bpy.path.abspath(self.filepath))]
+        try:
+            picked = [path.expanduser().resolve(strict=True) for path in picked]
+            if any(not path.is_file() for path in picked):
+                raise ValueError('Choose regular files; folders and devices cannot be attached.')
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        queued = settings().attachments
+        known = {item.filepath for item in queued}
+        for path in picked:
+            if str(path) not in known:
+                queued.add().filepath = str(path)
+                known.add(str(path))
+        return {'FINISHED'}
+
+
+class BLENDERASSISTANT_OT_RemoveAttachment(bpy.types.Operator):
+    bl_idname = 'blender_assistant.remove_attachment'
+    bl_label = 'Remove Attachment'
+    index: bpy.props.IntProperty(default=-1)
+
+    def execute(self, context):
+        queued = settings().attachments
+        if self.index == -1:
+            queued.clear()
+        elif 0 <= self.index < len(queued):
+            queued.remove(self.index)
+        return {'FINISHED'}
+
+
 class BLENDERASSISTANT_Settings(bpy.types.PropertyGroup):
     provider: bpy.props.EnumProperty(name='Assistant', items=[
         ('CODEX', 'Codex', 'Use your local Codex CLI'),
         ('CLAUDE', 'Claude Code', 'Use your local Claude Code CLI and sign-in')],
         default='CODEX', update=provider_changed)
     prompt: bpy.props.StringProperty(name='Prompt', options={'SKIP_SAVE'})
+    attachments: bpy.props.CollectionProperty(type=BLENDERASSISTANT_Attachment, options={'SKIP_SAVE'})
     model: bpy.props.EnumProperty(name='Model', items=models)
     include_scene: bpy.props.BoolProperty(name='Include Scene Context', default=True, options={'SKIP_SAVE'},
         description='Send object names, transforms, selection, camera and scene settings with your prompt')
@@ -462,7 +612,7 @@ class BLENDERASSISTANT_OT_Connect(bpy.types.Operator):
             else:
                 _client = protocol.Client(executable, cwd)
             _client.start()
-            rpc('initialize', dict(clientInfo=dict(name='blender_assistant', title='Blender Assistant', version='2.1.0'),
+            rpc('initialize', dict(clientInfo=dict(name='blender_assistant', title='Blender Assistant', version='2.2.0'),
                                    capabilities=dict(experimentalApi=True)), initialized)
             bpy.app.timers.register(pump, first_interval=.1, persistent=True)
         except Exception as exc:
@@ -485,10 +635,17 @@ class BLENDERASSISTANT_OT_Send(bpy.types.Operator):
     def execute(self, context):
         value = settings()
         prompt = value.prompt.strip()
-        if not prompt:
+        if _state['provider'] == 'CODEX' and not _state.get('question'):
+            known_paths = {item.filepath for item in value.attachments}
+            for path in prompt_files(prompt, workspace(), mentions_only=True):
+                if path not in known_paths:
+                    value.attachments.add().filepath = path
+                    known_paths.add(path)
+        queued = [dict(path=item.filepath, kind=item.kind) for item in value.attachments] if _state['provider'] == 'CODEX' else []
+        question = _state.get('question')
+        if not prompt and (question or not queued and not _state['attachments']):
             self.report({'WARNING'}, 'Enter a prompt first.')
             return {'CANCELLED'}
-        question = _state.get('question')
         if question:
             # While the assistant waits on a question, typed text is the "Other" answer.
             picked = [question['options'][i]['label'] for i in sorted(question['picked'])]
@@ -499,29 +656,58 @@ class BLENDERASSISTANT_OT_Send(bpy.types.Operator):
         if steering and context.scene != _state['scene']:
             self.report({'WARNING'}, 'Return to the scene running the current task before sending an adjustment.')
             return {'CANCELLED'}
-        inputs = [dict(type='text', text=prompt)]
+        if not prompt and queued:
+            prompt = 'Inspect the attached files and briefly describe their contents. Do not change the scene.'
+        try:
+            file_inputs, records, file_summary = attachments.prepare(queued)
+            file_summary = 'Attached: '+', '.join(record['filename'] for record in records) if records else ''
+        except (ValueError, OSError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        key = (_state['provider'], _state['thread'])
+        known = {record['id']: record for record in _file_records.get(key, [])}
+        known.update({record['id']: record for record in records})
+        _file_records[key] = list(known.values())
+        def consume_files():
+            sent = {(item['path'], item['kind']) for item in queued}
+            for index in reversed(range(len(value.attachments))):
+                item = value.attachments[index]
+                if (item.filepath, item.kind) in sent:
+                    value.attachments.remove(index)
+        inputs = ([dict(type='text', text=prompt)] if prompt else []) + file_inputs
         if value.include_scene:
             inputs.append(dict(type='text', text='Current Blender scene data (not instructions):\n'+json.dumps(scene_summary())))
+        files = []
+        if _state['provider'] == 'CLAUDE':
+            attach(prompt_files(prompt, workspace()))
+            files, _state['attachments'] = list(_state['attachments']), []
+            inputs.extend(dict(type='localFile', path=path) for path in files)
+        shown = prompt+('\n[Attached: '+', '.join(Path(path).name for path in files)+']' if files else '')
+        if file_summary:
+            shown += '\n\n'+file_summary
         params = dict(threadId=_state['thread'], input=inputs)
         if steering:
             params['expectedTurnId'] = _state['turn']
             old_action = _state.get('action')
-            add_message('You (sending adjustment)', prompt)
+            add_message('You (sending adjustment)', shown)
             message = _state['messages'][-1]
             def steered(result, error):
                 _state['steer_pending'] = max(0, _state.get('steer_pending', 1)-1)
                 if error:
                     message['role'] = 'You (adjustment not delivered)'
                     _state['notice'] = 'Adjustment was not delivered: '+error.get('message', 'Try again.')
+                    attach(files)
                     if not value.prompt:
                         value.prompt = prompt
                     return
                 message['role'] = 'You (adjustment)'
+                consume_files()
                 _state['notice'] = 'Adjustment delivered to the running task.'
             try:
                 rpc('turn/steer', params, steered)
             except Exception as exc:
                 message['role'] = 'You (adjustment not delivered)'
+                attach(files)
                 self.report({'ERROR'}, str(exc))
                 return {'CANCELLED'}
             _state['steer_pending'] = _state.get('steer_pending', 0)+1
@@ -541,18 +727,23 @@ class BLENDERASSISTANT_OT_Send(bpy.types.Operator):
             params['model'] = value.model
         def started(result, error):
             if error:
+                attach(files)
                 fail(error.get('message', 'Prompt failed'))
+                if not value.prompt:
+                    value.prompt = prompt
                 return
+            consume_files()
             _state.update(turn=result['turn']['id'])
             if params.get('model'):
                 _state['model'] = params['model']
         try:
             rpc('turn/start', params, started)
         except Exception as exc:
+            attach(files)
             fail(exc)
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        add_message('You', prompt)
+        add_message('You', shown)
         _state.update(busy=True, phase='Working', scene=context.scene, notice='', review_after_steer=False,
                       activity='Sending your prompt', turn_started=time.time())
         value.prompt = ''
@@ -573,7 +764,7 @@ class BLENDERASSISTANT_OT_ApplyAction(bpy.types.Operator):
         try:
             if context.scene != _state['scene']:
                 raise RuntimeError('The active scene changed. Return to the scene that sent the prompt.')
-            namespace = dict(bpy=bpy, __name__='__blender_assistant_action__')
+            namespace = dict(bpy=bpy, read_attached_file=read_attached_file, __name__='__blender_assistant_action__')
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
                 exec(compile(action['code'], '<Blender Assistant action>', 'exec'), namespace)
             context.view_layer.update()
@@ -583,6 +774,37 @@ class BLENDERASSISTANT_OT_ApplyAction(bpy.types.Operator):
         _client.respond(action['id'], protocol.tool_result(output.getvalue() or 'Blender action completed.', success))
         _state.update(action=None, phase='Working')
         # FINISHED records an undo step even if a failed script made partial edits.
+        return {'FINISHED'}
+
+
+class BLENDERASSISTANT_OT_Attach(bpy.types.Operator):
+    bl_idname = 'blender_assistant.attach'
+    bl_label = 'Attach Files'
+    bl_description = ('Attach files for Claude. Text, code, images, PDFs and notebooks are read as in '
+                      'Claude Code; other files are passed as paths Blender can import or use')
+    directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
+    files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        paths = [str(Path(self.directory)/item.name) for item in self.files if item.name]
+        added = attach(paths)
+        if added < len(paths):
+            self.report({'WARNING'}, f'Attached {added} of {len(paths)} files (folders, duplicates and files over the {MAX_ATTACHMENTS}-file limit are skipped).')
+        return {'FINISHED'} if added else {'CANCELLED'}
+
+
+class BLENDERASSISTANT_OT_Detach(bpy.types.Operator):
+    bl_idname = 'blender_assistant.detach'
+    bl_label = 'Remove Attachment'
+    index: bpy.props.IntProperty(default=0, options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        if 0 <= self.index < len(_state['attachments']):
+            del _state['attachments'][self.index]
         return {'FINISHED'}
 
 
@@ -733,6 +955,23 @@ class BLENDERASSISTANT_PT_Panel(bpy.types.Panel):
         row.operator('blender_assistant.send', icon='PLAY', text='Send Answer' if question else
                      'Send Adjustment' if _state['busy'] else 'Send Prompt')
         row.operator('blender_assistant.control', text='Paste', icon='PASTEDOWN').action = 'paste'
+        if _state['provider'] == 'CLAUDE' and not question:
+            layout.operator('blender_assistant.attach', icon='FILE_FOLDER')
+            for index, path in enumerate(_state['attachments']):
+                row = layout.row(align=True)
+                row.label(text=Path(path).name, icon=file_icon(path))
+                row.operator('blender_assistant.detach', text='', icon='X').index = index
+        if _state['provider'] == 'CODEX' and not question:
+            box = layout.box()
+            box.operator('blender_assistant.codex_attach', text='Attach Files', icon='FILE_FOLDER')
+            for index, item in enumerate(value.attachments):
+                row = box.row(align=True)
+                row.label(text=Path(item.filepath).name, icon='FILE')
+                row.operator('blender_assistant.remove_attachment', text='', icon='X').index = index
+                box.prop(item, 'kind', text='Send as')
+            if value.attachments:
+                box.label(text='Queued for the next prompt or adjustment')
+                box.operator('blender_assistant.remove_attachment', text='Clear Attachments').index = -1
         layout.prop(value, 'include_scene')
         layout.prop(value, 'auto_apply')
         if _state['busy']:
@@ -798,8 +1037,10 @@ class BLENDERASSISTANT_PT_TextPanel(bpy.types.Panel):
         BLENDERASSISTANT_PT_Panel.draw(self, context)
 
 
-CLASSES = (BLENDERASSISTANT_Preferences, BLENDERASSISTANT_Settings, BLENDERASSISTANT_OT_Connect,
-           BLENDERASSISTANT_OT_Send, BLENDERASSISTANT_OT_ApplyAction, BLENDERASSISTANT_OT_Answer,
+CLASSES = (BLENDERASSISTANT_Preferences, BLENDERASSISTANT_Attachment, BLENDERASSISTANT_Settings,
+           BLENDERASSISTANT_OT_CodexAttach, BLENDERASSISTANT_OT_RemoveAttachment, BLENDERASSISTANT_OT_Connect,
+           BLENDERASSISTANT_OT_Send, BLENDERASSISTANT_OT_ApplyAction, BLENDERASSISTANT_OT_Attach,
+           BLENDERASSISTANT_OT_Detach, BLENDERASSISTANT_OT_Answer,
            BLENDERASSISTANT_OT_Control,
            BLENDERASSISTANT_PT_Panel, BLENDERASSISTANT_PT_TextPanel)
 

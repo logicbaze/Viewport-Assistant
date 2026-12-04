@@ -10,6 +10,8 @@ import argparse
 import asyncio
 from datetime import datetime
 import json
+import mimetypes
+import os
 from pathlib import Path
 import re
 import sys
@@ -28,9 +30,23 @@ QUOTA_UNAVAILABLE = (
 )
 MCP_SERVER = 'blender'
 TOOL_NAMES = ('blender_scene', 'blender_python', 'blender_ask_user')
+# Claude Code's own Read tool, so attachments open exactly as in the CLI. A
+# PreToolUse hook limits it to files the user attached in Blender.
+READ_TOOL = 'Read'
 TOOL_ACTIVITY = {'blender_scene': 'Reading the scene',
                  'blender_python': 'Writing a scene action',
-                 'blender_ask_user': 'Writing a question'}
+                 'blender_ask_user': 'Writing a question',
+                 READ_TOOL: 'Reading an attachment'}
+ATTACHMENT_INSTRUCTIONS = '''
+Attached files: the user can attach files in Blender; their paths are listed in
+the prompt. This is the one exception to the tool rule above: open attachments
+with the Read tool, as Claude Code does (text and code, PNG/JPEG/GIF/WebP images,
+PDFs with pages for long ones, Jupyter notebooks). Read works only on attached
+files. Formats Read cannot open, such as audio, video, 3D models and .blend
+files, are assets: use their paths in blender_python, for example to import them
+or add them to the timeline.
+'''
+MAX_ATTACHMENTS = 20
 # Claude's named plan windows -> (bucket, label, period, minutes) in the panel's
 # Codex-shaped quota payload. Unknown windows are skipped, never guessed.
 WINDOWS = {'five_hour': ('claude', 'Claude', 'primary', 300),
@@ -54,6 +70,34 @@ def _input_text(params):
         if isinstance(item, dict) and item.get('type') == 'text':
             values.append(str(item.get('text', '')))
     return '\n\n'.join(value for value in values if value)
+
+
+def _attachment_paths(params):
+    """Absolute paths of existing files sent as localFile input items."""
+    paths = []
+    for item in params.get('input') or []:
+        if isinstance(item, dict) and item.get('type') == 'localFile':
+            path = os.path.realpath(os.path.expanduser(str(item.get('path') or '')))
+            if os.path.isabs(path) and os.path.isfile(path) and path not in paths:
+                paths.append(path)
+    return paths[:MAX_ATTACHMENTS]
+
+
+def _size(path):
+    size = os.path.getsize(path)
+    if size < 1024:
+        return f'{size} bytes'
+    if size < 1024**2:
+        return f'{size/1024:.1f} KB'
+    return f'{size/1024**2:.1f} MB'
+
+
+def _attachment_note(paths):
+    lines = ['Attached files (chosen by the user in Blender):']
+    for path in paths:
+        kind = mimetypes.guess_type(path)[0] or 'unknown type'
+        lines.append(f'- {path} ({kind}, {_size(path)})')
+    return '\n'.join(lines)
 
 
 def _models_from_info(info):
@@ -203,6 +247,7 @@ class ClaudeWorker:
         self.usage_checked = 0
         self.usage_error = ''
         self.activity = ''
+        self.attachments = set()
         self.current_item = None
         self.current_text = ''
         self.query_had_text = False
@@ -254,20 +299,39 @@ class ClaudeWorker:
 
         return [blender_scene, blender_python, blender_ask_user]
 
+    async def _gate_read(self, hook_input, tool_use_id, context):
+        """PreToolUse hook: Read may open only files the user attached."""
+        path = str((hook_input.get('tool_input') or {}).get('file_path') or '')
+        allowed = os.path.realpath(os.path.expanduser(path)) in self.attachments
+        reason = ('Attached by the user in Blender.' if allowed else
+                  'Only files the user attached in Blender can be read. Ask them to attach it.')
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse',
+                                       'permissionDecision': 'allow' if allowed else 'deny',
+                                       'permissionDecisionReason': reason}}
+
+    def _prompt_with_attachments(self, params):
+        prompt = _input_text(params)
+        paths = _attachment_paths(params)
+        if not paths:
+            return prompt
+        self.attachments.update(paths)
+        return '\n\n'.join(value for value in (prompt, _attachment_note(paths)) if value)
+
     async def _new_client(self, session_id=None, resume=None, model=None):
         sdk = self._load_sdk()
         mcp = sdk.create_sdk_mcp_server(MCP_SERVER, '1.0.0', self._make_tools())
         options = sdk.ClaudeAgentOptions(
             cli_path=self.claude,
             cwd=self.cwd,
-            tools=[],
+            tools=[READ_TOOL],
             mcp_servers={MCP_SERVER: mcp},
             strict_mcp_config=True,
-            allowed_tools=[f'mcp__{MCP_SERVER}__{name}' for name in TOOL_NAMES],
+            allowed_tools=[f'mcp__{MCP_SERVER}__{name}' for name in TOOL_NAMES] + [READ_TOOL],
+            hooks={'PreToolUse': [sdk.HookMatcher(matcher=READ_TOOL, hooks=[self._gate_read])]},
             permission_mode='dontAsk',
             setting_sources=[],
             skills=[],
-            system_prompt=INSTRUCTIONS.replace('Codex', 'Claude'),
+            system_prompt=INSTRUCTIONS.replace('Codex', 'Claude') + ATTACHMENT_INSTRUCTIONS,
             include_partial_messages=True,
             verbatim_prompts=True,
             session_id=session_id,
@@ -561,6 +625,7 @@ class ClaudeWorker:
                 await self.initialize()
                 if self.thread_opened:
                     self.thread_id = str(uuid.uuid4())
+                    self.attachments.clear()
                     self.selected_model = params.get('model') or None
                     await self._replace_client(session_id=self.thread_id,
                                                model=self.selected_model)
@@ -591,7 +656,7 @@ class ClaudeWorker:
                     raise RuntimeError('The Claude conversation is not open.')
                 if self.turn_task and not self.turn_task.done():
                     raise RuntimeError('A Claude turn is already running.')
-                prompt = _input_text(params)
+                prompt = self._prompt_with_attachments(params)
                 if not prompt:
                     raise RuntimeError('The prompt is empty.')
                 model = params.get('model')
@@ -611,7 +676,7 @@ class ClaudeWorker:
                 expected = str(params.get('expectedTurnId') or '')
                 if not self.active_turn or expected != self.active_turn:
                     raise RuntimeError('No matching active Claude turn.')
-                prompt = _input_text(params)
+                prompt = self._prompt_with_attachments(params)
                 if not prompt:
                     raise RuntimeError('The adjustment is empty.')
                 self.pending_steer.append(prompt)

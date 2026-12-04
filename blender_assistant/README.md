@@ -1,4 +1,4 @@
-# Blender Assistant 2.1
+# Blender Assistant 2.2
 
 A Blender sidebar for **Codex** and **Claude Code**, using their locally installed
 CLI clients and existing sign-ins. Inference runs on the selected provider's
@@ -11,6 +11,25 @@ then connect. Enter a prompt in the multiline editor and click **Send Prompt**.
 While working, **Send Adjustment** updates the current task. Revised actions
 require review. Provider switching is disabled during an active task; finish or
 stop it before changing assistants.
+
+With **Codex**, click **Attach Files** to select multiple files of any type, or
+mention a local file with `@/absolute/path` or `@"path with spaces"` (relative
+mentions resolve from the configured workspace). There is no extension filter.
+**Auto** sends raster images as native Codex `localImage` inputs, text/code as
+bounded previews, and other files as local binary references. **Send as → Image**
+uses the installed CLI's decoder explicitly; **File reference** skips visual
+input. Model and CLI decoder limits still apply. Files such as PDF, DOCX, audio,
+video and `.blend` assets are references for inspection/import, not automatically
+decoded multimodal inputs. Attaching a script never executes it.
+
+The assistant can page through explicitly attached files with a read-only tool.
+Text previews are limited to 16,000 characters per file and 48,000 characters in
+total; more content is available through paged reads. Binary formats may require
+a parser or reviewed Blender Python to inspect/import. Existing conversations
+can use the reviewed `read_attached_file()` helper; newly created Codex
+conversations also have the dedicated attachment reader. The queue clears after
+accepted delivery and stays available on send failure. Attachments also work
+with **Send Adjustment**, and Codex's queued files are not sent to Claude.
 
 The status line at the top of the panel always says what the assistant is doing:
 working (with the current step, such as Thinking, Reading the scene or Writing a
@@ -46,7 +65,7 @@ that counter.
 
 ## Install
 
-Install `blender-assistant-2.1.0.zip` using Preferences → Add-ons → Install from
+Install `blender-assistant-2.2.0.zip` using Preferences → Add-ons → Install from
 Disk. Enable **Blender Assistant**. This replaces **Codex for Blender**; migration
 on this Mac preserves its Codex conversation ID, prompt settings, and transcript.
 The legacy add-on files remain available but the old add-on is disabled.
