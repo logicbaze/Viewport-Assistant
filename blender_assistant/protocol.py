@@ -19,6 +19,16 @@ TOOLS = [
              'summary': dict(type='string', description='Short description of the intended Blender change'),
              'code': dict(type='string', description='Python using bpy; runs on Blender main thread')},
              required=['summary', 'code'], additionalProperties=False)),
+    dict(type='function', name='blender_ask_user',
+         description='Ask the user a question in the Blender panel and wait for the reply. Use it when you need a decision you cannot make from the request or the scene. Offer 2-4 short options; the user picks one (several when multiSelect is true) or types their own answer instead.',
+         inputSchema=dict(type='object', properties={
+             'question': dict(type='string', description='The complete question, ending with a question mark'),
+             'options': dict(type='array', minItems=2, maxItems=4, items=dict(type='object', properties={
+                 'label': dict(type='string', description='Short choice text, 1-5 words'),
+                 'description': dict(type='string', description='What choosing this means')},
+                 required=['label'], additionalProperties=False)),
+             'multiSelect': dict(type='boolean', description='Allow choosing several options')},
+             required=['question', 'options'], additionalProperties=False)),
 ]
 
 INSTRUCTIONS = '''You are an AI assistant inside Blender. Work on the open Blender scene using
@@ -26,6 +36,9 @@ blender_scene and blender_python. Use these client tools for scene reads and edi
 do not use shell, external MCP, network, filesystem, or other application tools.
 The user is issuing commands from Blender. Fulfill the command with concrete bpy
 operations, then briefly describe the result. Read the scene first when needed.
+When you need the user to choose, call blender_ask_user with clear options rather
+than asking in plain text; their reply arrives as the tool result. Ask only when
+the choice is genuinely theirs and cannot be settled from the request or scene.
 Python actions are reviewed by the user unless they enabled automatic actions.
 Keep Python actions short; long renders should use non-blocking add-on operators.
 Never read credentials, run subprocesses, delete files, save/overwrite blend files,

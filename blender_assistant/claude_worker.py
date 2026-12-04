@@ -8,10 +8,12 @@ sent back to Blender, where scene reads and reviewed Python execution happen.
 
 import argparse
 import asyncio
+from datetime import datetime
 import json
 from pathlib import Path
 import re
 import sys
+import time
 import uuid
 
 try:
@@ -22,10 +24,20 @@ except ImportError:  # Executed directly by protocol.ClaudeClient.
 
 
 QUOTA_UNAVAILABLE = (
-    'Claude Code does not expose remaining plan allowance through this connection.'
+    'Claude has not reported plan usage yet. It updates after each reply.'
 )
 MCP_SERVER = 'blender'
-TOOL_NAMES = ('blender_scene', 'blender_python')
+TOOL_NAMES = ('blender_scene', 'blender_python', 'blender_ask_user')
+TOOL_ACTIVITY = {'blender_scene': 'Reading the scene',
+                 'blender_python': 'Writing a scene action',
+                 'blender_ask_user': 'Writing a question'}
+# Claude's named plan windows -> (bucket, label, period, minutes) in the panel's
+# Codex-shaped quota payload. Unknown windows are skipped, never guessed.
+WINDOWS = {'five_hour': ('claude', 'Claude', 'primary', 300),
+           'seven_day': ('claude', 'Claude', 'secondary', 10080),
+           'seven_day_opus': ('claude_opus', 'Opus', 'primary', 10080),
+           'seven_day_sonnet': ('claude_sonnet', 'Sonnet', 'primary', 10080)}
+USAGE_REFRESH_SECONDS = 10
 
 
 def _safe_error(exc):
@@ -101,6 +113,57 @@ def normalize_usage(usage, model_usage=None, cumulative=None):
     return result
 
 
+def _epoch(value):
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        return int(datetime.fromisoformat(str(value)).timestamp())
+    except (TypeError, ValueError):
+        return None
+
+
+def _window(utilization, resets, minutes, scale):
+    try:
+        used = round(float(utilization) * scale, 1)
+    except (TypeError, ValueError):
+        return None
+    return dict(usedPercent=max(0, min(100, used)), windowDurationMins=minutes,
+                resetsAt=_epoch(resets))
+
+
+def rate_buckets(windows, scale):
+    """Group Claude plan windows into the add-on's rateLimitsByLimitId shape.
+
+    Rate-limit events report utilization as a 0-1 fraction (scale 100);
+    get_usage reports percentages (scale 1).
+    """
+    buckets = {}
+    for key, value in (windows or {}).items():
+        if key not in WINDOWS or not isinstance(value, dict):
+            continue
+        bucket_id, name, period, minutes = WINDOWS[key]
+        window = _window(value.get('utilization'),
+                         value.get('resetsAt', value.get('resets_at')), minutes, scale)
+        if window:
+            bucket = buckets.setdefault(bucket_id, dict(limitId=bucket_id, limitName=name))
+            bucket[period] = window
+    return buckets
+
+
+def usage_buckets(report):
+    """Read the plan meters from the CLI's get_usage reply (the data behind /usage)."""
+    limits = (report or {}).get('rate_limits') or {}
+    buckets = rate_buckets(limits, 1)
+    names = {bucket['limitName'] for bucket in buckets.values()}
+    for row in limits.get('model_scoped') or []:
+        name = str((row or {}).get('display_name') or '').strip()
+        window = _window((row or {}).get('utilization'), (row or {}).get('resets_at'), 10080, 1)
+        if name and window and name not in names:
+            bucket_id = 'claude_'+re.sub(r'\W+', '_', name.lower())
+            buckets[bucket_id] = dict(limitId=bucket_id, limitName=name, primary=window)
+    return buckets
+
+
 def _tool_reply(result, error=None):
     if error:
         return {'content': [{'type': 'text', 'text': _safe_error(error)}], 'isError': True}
@@ -137,11 +200,17 @@ class ClaudeWorker:
         self.tool_sequence = 0
         self.usage = {}
         self.rate_limits = {}
+        self.usage_checked = 0
+        self.usage_error = ''
+        self.activity = ''
         self.current_item = None
         self.current_text = ''
         self.query_had_text = False
         self.closed = False
         self.write_lock = asyncio.Lock()
+        # Held while the CLI client is swapped, so control requests such as
+        # get_usage never go to a client that is being disconnected.
+        self.client_lock = asyncio.Lock()
 
     def _load_sdk(self):
         if self.sdk is None:
@@ -178,7 +247,12 @@ class ClaudeWorker:
         async def blender_python(arguments):
             return await self._call_host_tool('blender_python', arguments)
 
-        return [blender_scene, blender_python]
+        @sdk.tool('blender_ask_user', definitions['blender_ask_user']['description'],
+                  definitions['blender_ask_user']['inputSchema'])
+        async def blender_ask_user(arguments):
+            return await self._call_host_tool('blender_ask_user', arguments)
+
+        return [blender_scene, blender_python, blender_ask_user]
 
     async def _new_client(self, session_id=None, resume=None, model=None):
         sdk = self._load_sdk()
@@ -211,10 +285,11 @@ class ClaudeWorker:
     async def _replace_client(self, session_id=None, resume=None, model=None):
         if self.turn_task and not self.turn_task.done():
             raise RuntimeError('Cannot change conversations during an active turn.')
-        old, self.client = self.client, None
-        if old:
-            await old.disconnect()
-        self.client = await self._new_client(session_id=session_id, resume=resume, model=model)
+        async with self.client_lock:
+            old, self.client = self.client, None
+            if old:
+                await old.disconnect()
+            self.client = await self._new_client(session_id=session_id, resume=resume, model=model)
 
     async def initialize(self):
         if self.client:
@@ -222,10 +297,45 @@ class ClaudeWorker:
         self.thread_id = str(uuid.uuid4())
         await self._replace_client(session_id=self.thread_id)
 
+    async def _set_activity(self, activity):
+        """Tell Blender what the running turn is doing, only when it changes."""
+        if not self.active_turn or activity == self.activity:
+            return
+        self.activity = activity
+        await self.notify('assistant/activity', {'threadId': self.thread_id,
+            'turnId': self.active_turn, 'activity': activity})
+
+    async def _refresh_usage(self):
+        """Fetch plan meters through the CLI's get_usage control request.
+
+        It backs Claude Code's /usage and needs no model call. The SDK has no
+        public wrapper yet, so a missing method falls back to rate-limit events.
+        """
+        async with self.client_lock:
+            send = getattr(getattr(self.client, '_query', None), '_send_control_request', None)
+            if not send or time.monotonic() - self.usage_checked < USAGE_REFRESH_SECONDS:
+                return
+            self.usage_checked = time.monotonic()
+            try:
+                report = await asyncio.wait_for(send({'subtype': 'get_usage'}), timeout=15)
+            except Exception as exc:
+                self.usage_checked = 0
+                self.usage_error = 'Claude plan usage could not be read: '+_safe_error(exc)
+                return
+        report = report if isinstance(report, dict) else {}
+        buckets = usage_buckets(report)
+        if buckets:
+            self.rate_limits = buckets
+            self.usage_error = ''
+        elif report.get('rate_limits_available') is False:
+            self.usage_error = 'Plan usage limits apply to Claude subscription sign-ins only.'
+
     async def _call_host_tool(self, name, arguments):
         if not self.active_turn:
             return {'content': [{'type': 'text', 'text': 'No active Blender turn.'}],
                     'isError': True}
+        if name == 'blender_scene':
+            await self._set_activity(TOOL_ACTIVITY[name])
         self.tool_sequence += 1
         rid = f'claude-tool-{self.tool_sequence}-{uuid.uuid4().hex[:8]}'
         future = asyncio.get_running_loop().create_future()
@@ -242,6 +352,7 @@ class ClaudeWorker:
                     'isError': True}
         finally:
             self.tool_waiters.pop(rid, None)
+            await self._set_activity('Thinking')
 
     def _cancel_turn_tools(self, turn_id, message):
         for future, owner in list(self.tool_waiters.values()):
@@ -269,6 +380,16 @@ class ClaudeWorker:
             raw = event.get('message') or {}
             self.current_item = str(raw.get('id') or getattr(message, 'uuid', None) or uuid.uuid4())
             self.current_text = ''
+            await self._set_activity('Thinking')
+        elif kind == 'content_block_start':
+            block = event.get('content_block') or {}
+            if block.get('type') == 'text':
+                await self._set_activity('Writing a reply')
+            elif block.get('type') == 'tool_use':
+                name = str(block.get('name') or '').rsplit('__', 1)[-1]
+                await self._set_activity(TOOL_ACTIVITY.get(name, 'Using a tool'))
+            elif 'thinking' in str(block.get('type')):
+                await self._set_activity('Thinking')
         elif kind == 'content_block_delta':
             delta = event.get('delta') or {}
             if delta.get('type') != 'text_delta' or not delta.get('text'):
@@ -306,16 +427,16 @@ class ClaudeWorker:
         info = getattr(message, 'rate_limit_info', None)
         if info is None:
             return
-        utilization = getattr(info, 'utilization', None)
-        if utilization is None:
-            return
-        used = float(utilization) * 100 if float(utilization) <= 1 else float(utilization)
-        limit_id = str(getattr(info, 'rate_limit_type', None) or 'claude')
-        update = dict(limitId=limit_id, limitName=limit_id.replace('_', ' ').title(),
-                      primary=dict(usedPercent=max(0, min(100, used)),
-                                   resetsAt=getattr(info, 'resets_at', None)))
-        self.rate_limits[limit_id] = update
-        await self.notify('account/rateLimits/updated', {'rateLimits': update})
+        # Current CLIs report every plan window under raw.unifiedWindows and
+        # leave the top-level utilization empty.
+        windows = dict((getattr(info, 'raw', None) or {}).get('unifiedWindows') or {})
+        kind = getattr(info, 'rate_limit_type', None)
+        if kind and kind not in windows and getattr(info, 'utilization', None) is not None:
+            windows[kind] = dict(utilization=info.utilization,
+                                 resetsAt=getattr(info, 'resets_at', None))
+        for bucket_id, update in rate_buckets(windows, 100).items():
+            self.rate_limits[bucket_id] = dict(self.rate_limits.get(bucket_id) or {}, **update)
+            await self.notify('account/rateLimits/updated', {'rateLimits': update})
 
     async def _process_message(self, message):
         kind = type(message).__name__
@@ -325,6 +446,8 @@ class ClaudeWorker:
             await self._process_assistant(message)
         elif kind == 'RateLimitEvent':
             await self._process_rate_limit(message)
+        elif kind == 'SystemMessage' and getattr(message, 'subtype', '') == 'api_retry':
+            await self._set_activity('Retrying the connection')
 
     async def _run_turn(self, prompt, turn_id):
         sdk = self._load_sdk()
@@ -357,6 +480,7 @@ class ClaudeWorker:
                     next_prompt = '\n\n'.join(self.pending_steer)
                     self.pending_steer.clear()
                     self.stop_requested = False
+                    await self._set_activity('Reading your adjustment')
                     continue
                 next_prompt = None
                 if self.stop_requested or (result_message is not None and
@@ -378,6 +502,7 @@ class ClaudeWorker:
                 turn['error'] = {'message': error}
             await self.notify('turn/completed', {'threadId': self.thread_id, 'turn': turn})
             self.active_turn = ''
+            self.activity = ''
             self.turn_task = None
             self.pending_steer.clear()
             self.stop_requested = False
@@ -426,9 +551,11 @@ class ClaudeWorker:
                     reply['nextCursor'] = str(start + limit)
                 await self.result(rid, reply)
             elif method == 'account/rateLimits/read':
+                await self._refresh_usage()
                 payload = {'rateLimitsByLimitId': dict(self.rate_limits)}
                 if not self.rate_limits:
-                    payload.update(rateLimits={}, unavailableReason=QUOTA_UNAVAILABLE)
+                    payload.update(rateLimits={},
+                                   unavailableReason=self.usage_error or QUOTA_UNAVAILABLE)
                 await self.result(rid, payload)
             elif method == 'thread/start':
                 await self.initialize()
@@ -473,6 +600,7 @@ class ClaudeWorker:
                     self.selected_model = model
                 turn_id = str(uuid.uuid4())
                 self.active_turn = turn_id
+                self.activity = ''
                 self.stop_requested = False
                 self.pending_steer.clear()
                 self.turn_task = asyncio.create_task(self._run_turn(prompt, turn_id))

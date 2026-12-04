@@ -1,4 +1,4 @@
-# Blender Assistant 2.0
+# Blender Assistant 2.1
 
 A Blender sidebar for **Codex** and **Claude Code**, using their locally installed
 CLI clients and existing sign-ins. Inference runs on the selected provider's
@@ -11,6 +11,15 @@ then connect. Enter a prompt in the multiline editor and click **Send Prompt**.
 While working, **Send Adjustment** updates the current task. Revised actions
 require review. Provider switching is disabled during an active task; finish or
 stop it before changing assistants.
+
+The status line at the top of the panel always says what the assistant is doing:
+working (with the current step, such as Thinking, Reading the scene or Writing a
+reply, and the elapsed time), waiting for your review or answer (highlighted), or
+idle and ready for the next prompt.
+
+When the assistant needs a decision it asks in the panel with clickable options.
+Click one to answer; multi-choice questions toggle options, then **Send Selected**.
+To answer something else, type it in the prompt box and click **Send Answer**.
 
 Scene Python actions wait for **Apply** or **Decline** by default. **Review Python**
 opens the proposed code in Blender's Text Editor, which also has an Assistant
@@ -25,15 +34,19 @@ saved conversation ID and runtime transcript. Switching providers does not
 transfer the other provider's conversation.
 
 The header shows the selected provider, its actual reported model, sign-in plan
-when available, and reported allowance data. **Usage Details** shows token use.
-Missing provider allowance or token-balance fields are marked unavailable; Codex
-percentages are never displayed as Claude allowance, and no exact remaining-token
-balance is invented. Claude token totals cover the current conversation since
-connecting; reconnecting resets that counter.
+when available, and reported allowance data. Claude shows its 5-hour and weekly
+plan meters (plus any model-specific weekly limit) as percent left, read from the
+same data as Claude Code's `/usage` on connect, after each reply and on
+**Refresh Allowance**; rate-limit events from each reply keep them current.
+**Usage Details** shows reset times and token use. Missing provider allowance or
+token-balance fields are marked unavailable; Codex percentages are never displayed
+as Claude allowance, and no exact remaining-token balance is invented. Claude
+token totals cover the current conversation since connecting; reconnecting resets
+that counter.
 
 ## Install
 
-Install `blender-assistant-2.0.0.zip` using Preferences → Add-ons → Install from
+Install `blender-assistant-2.1.0.zip` using Preferences → Add-ons → Install from
 Disk. Enable **Blender Assistant**. This replaces **Codex for Blender**; migration
 on this Mac preserves its Codex conversation ID, prompt settings, and transcript.
 The legacy add-on files remain available but the old add-on is disabled.

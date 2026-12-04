@@ -1,5 +1,5 @@
 bl_info = {
-    'name': 'Blender Assistant', 'author': 'AI Collaborator', 'version': (2, 0, 0),
+    'name': 'Blender Assistant', 'author': 'AI Collaborator', 'version': (2, 1, 0),
     'blender': (4, 1, 0), 'category': '3D View',
     'location': 'View3D > Sidebar > Assistant',
     'description': 'Use Codex or Claude Code from Blender with streaming replies and reviewed scene actions',
@@ -23,7 +23,8 @@ _client = None
 _state = dict(phase='Disconnected', busy=False, ready=False, thread='', model='', plan='',
               quota={}, usage={}, messages=[], action=None, scene=None,
               turn='', notice='', refreshed=0, account_type='', steer_pending=0,
-              review_after_steer=False, provider='CODEX')
+              review_after_steer=False, provider='CODEX', question=None, activity='',
+              turn_started=0)
 _model_items = [('DEFAULT', 'Keep session model', 'Use the current assistant session model')]
 _model_catalog = {}
 _histories = {'CODEX': [], 'CLAUDE': []}
@@ -112,7 +113,66 @@ def scene_summary():
 
 
 def fail(error):
-    _state.update(phase='Error', notice=str(error), busy=False, ready=False)
+    _state.update(phase='Error', notice=str(error), busy=False, ready=False, question=None)
+
+
+# Codex app-server item types worth naming while a turn runs.
+CODEX_ACTIVITY = {'reasoning': 'Thinking', 'agentMessage': 'Writing a reply',
+                  'dynamicToolCall': 'Using Blender tools', 'mcpToolCall': 'Using a tool'}
+
+
+def status():
+    """Return (text, icon, alert): working, waiting on the user, or idle."""
+    phase = _state['phase']
+    if phase == 'Error':
+        return 'Error - see the message below', 'ERROR', True
+    if not _client:
+        return 'Not connected', 'UNLINKED', False
+    if _state['question']:
+        return provider_name()+' is waiting for your answer', 'QUESTION', True
+    if _state['action']:
+        return provider_name()+' is waiting for your review', 'INFO', True
+    if _state['busy'] and (_state['turn'] or _state['turn_started']):
+        if phase == 'Stopping':
+            return 'Stopping...', 'CANCEL', False
+        seconds = int(time.time()-_state['turn_started']) if _state['turn_started'] else 0
+        dots = '.'*(int(time.time()*2) % 3+1)
+        activity = _state['activity'] or 'Working'
+        return f'{activity}{dots}  {seconds//60}:{seconds%60:02d}', 'SORTTIME', False
+    if _state['busy']:
+        return phase+'...', 'FILE_REFRESH', False
+    last = {'Completed': 'last task finished', 'Interrupted': 'last task stopped',
+            'Failed': 'last task failed'}.get(phase)
+    return 'Idle - ready for your next prompt'+(' ('+last+')' if last else ''), 'CHECKMARK', False
+
+
+def read_question(arguments):
+    """Validate a blender_ask_user call into a bounded panel question."""
+    if not isinstance(arguments, dict) or not isinstance(arguments.get('question'), str):
+        return None
+    text = arguments['question'].strip()[:2000]
+    options = []
+    for option in arguments.get('options') or []:
+        label = option.get('label') if isinstance(option, dict) else option
+        if isinstance(label, str) and label.strip():
+            note = option.get('description', '') if isinstance(option, dict) else ''
+            options.append(dict(label=label.strip()[:80], description=str(note or '').strip()[:300]))
+    if not text:
+        return None
+    return dict(text=text, options=options[:6], multi=bool(arguments.get('multiSelect')), picked=set())
+
+
+def answer_question(choices=(), other=''):
+    """Send the user's picked options and/or typed answer back as the tool result."""
+    question = _state['question']
+    parts = []
+    if choices:
+        parts.append('User selected: '+', '.join(choices))
+    if other:
+        parts.append('User answered in their own words: '+other)
+    _client.respond(question['id'], protocol.tool_result('\n'.join(parts)))
+    add_message('You (answer)', '\n'.join(list(choices)+([other] if other else [])))
+    _state.update(question=None, activity='Thinking')
 
 
 def rpc(method, params=None, callback=None):
@@ -235,6 +295,16 @@ def handle_event(event):
                     _state['phase'] = 'Review scene action'
                     if settings().auto_apply and not _state.get('review_after_steer'):
                         bpy.ops.blender_assistant.apply_action()
+            elif params.get('tool') == 'blender_ask_user':
+                question = read_question(params.get('arguments'))
+                if not question:
+                    _client.respond(event['id'], protocol.tool_result('Invalid question: include question text.', False))
+                elif _state['question']:
+                    _client.respond(event['id'], protocol.tool_result('Another question is awaiting an answer.', False))
+                else:
+                    _state['question'] = dict(question, id=event['id'])
+                    add_message(provider_name()+' (question)', question['text']+''.join(
+                        '\n- '+option['label'] for option in question['options']))
             else:
                 _client.respond(event['id'], protocol.tool_result('Unknown Blender tool.', False))
         elif method in {'item/commandExecution/requestApproval', 'item/fileChange/requestApproval'}:
@@ -261,10 +331,11 @@ def handle_event(event):
             add_message(provider_name(), item.get('text', ''), item['id'])
     elif method == 'turn/started':
         _state.update(turn=params['turn']['id'], busy=True, phase='Working')
+        _state['turn_started'] = _state['turn_started'] or time.time()
     elif method == 'turn/completed':
         turn = params.get('turn', {})
         _state.update(busy=False, turn='', action=None, phase=turn.get('status', 'completed').title(),
-                      review_after_steer=False)
+                      review_after_steer=False, question=None, activity='', turn_started=0)
         if turn.get('error'):
             _state['notice'] = turn['error'].get('message', str(turn['error']))
         refresh_usage()
@@ -285,6 +356,10 @@ def handle_event(event):
         _state.update(model=params.get('toModel', _state['model']), notice=provider_name()+' rerouted this turn: '+params.get('reason', ''))
     elif method == 'assistant/model/updated':
         _state['model'] = params['model']
+    elif method == 'assistant/activity':
+        _state['activity'] = str(params.get('activity') or '')[:60]
+    elif method == 'item/started' and (params.get('item') or {}).get('type') in CODEX_ACTIVITY:
+        _state['activity'] = CODEX_ACTIVITY[params['item']['type']]
     elif method == 'error':
         _state['notice'] = (params.get('error') or {}).get('message', provider_name()+' reported an error.')
 
@@ -311,7 +386,7 @@ def disconnect():
         _client.close()
     _client = None
     _state.update(phase='Disconnected', busy=False, ready=False, thread='', turn='', action=None, scene=None,
-                  steer_pending=0, review_after_steer=False)
+                  steer_pending=0, review_after_steer=False, question=None, activity='', turn_started=0)
     if bpy.app.timers.is_registered(pump):
         bpy.app.timers.unregister(pump)
 
@@ -387,7 +462,7 @@ class BLENDERASSISTANT_OT_Connect(bpy.types.Operator):
             else:
                 _client = protocol.Client(executable, cwd)
             _client.start()
-            rpc('initialize', dict(clientInfo=dict(name='blender_assistant', title='Blender Assistant', version='2.0.0'),
+            rpc('initialize', dict(clientInfo=dict(name='blender_assistant', title='Blender Assistant', version='2.1.0'),
                                    capabilities=dict(experimentalApi=True)), initialized)
             bpy.app.timers.register(pump, first_interval=.1, persistent=True)
         except Exception as exc:
@@ -413,6 +488,13 @@ class BLENDERASSISTANT_OT_Send(bpy.types.Operator):
         if not prompt:
             self.report({'WARNING'}, 'Enter a prompt first.')
             return {'CANCELLED'}
+        question = _state.get('question')
+        if question:
+            # While the assistant waits on a question, typed text is the "Other" answer.
+            picked = [question['options'][i]['label'] for i in sorted(question['picked'])]
+            answer_question(picked, prompt)
+            value.prompt = ''
+            return {'FINISHED'}
         steering = bool(_state['busy'])
         if steering and context.scene != _state['scene']:
             self.report({'WARNING'}, 'Return to the scene running the current task before sending an adjustment.')
@@ -471,7 +553,8 @@ class BLENDERASSISTANT_OT_Send(bpy.types.Operator):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         add_message('You', prompt)
-        _state.update(busy=True, phase='Working', scene=context.scene, notice='', review_after_steer=False)
+        _state.update(busy=True, phase='Working', scene=context.scene, notice='', review_after_steer=False,
+                      activity='Sending your prompt', turn_started=time.time())
         value.prompt = ''
         return {'FINISHED'}
 
@@ -500,6 +583,35 @@ class BLENDERASSISTANT_OT_ApplyAction(bpy.types.Operator):
         _client.respond(action['id'], protocol.tool_result(output.getvalue() or 'Blender action completed.', success))
         _state.update(action=None, phase='Working')
         # FINISHED records an undo step even if a failed script made partial edits.
+        return {'FINISHED'}
+
+
+class BLENDERASSISTANT_OT_Answer(bpy.types.Operator):
+    bl_idname = 'blender_assistant.answer'
+    bl_label = 'Answer Assistant'
+    index: bpy.props.IntProperty(default=-1, options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        question = _state.get('question')
+        if question and 0 <= properties.index < len(question['options']):
+            option = question['options'][properties.index]
+            return option['description'] or option['label']
+        return 'Send the selected options'
+
+    def execute(self, context):
+        question = _state.get('question')
+        if not question or not _client:
+            return {'CANCELLED'}
+        options = question['options']
+        if 0 <= self.index < len(options) and question['multi']:
+            question['picked'] ^= {self.index}
+            return {'FINISHED'}
+        picked = [self.index] if 0 <= self.index < len(options) else sorted(question['picked'])
+        if not picked:
+            self.report({'WARNING'}, 'Choose an option or type your own answer.')
+            return {'CANCELLED'}
+        answer_question([options[i]['label'] for i in picked])
         return {'FINISHED'}
 
 
@@ -562,7 +674,11 @@ class BLENDERASSISTANT_PT_Panel(bpy.types.Panel):
         row.enabled = not _state['busy']
         row.prop(value, 'provider')
         box = layout.box()
-        box.label(text=_state['phase'], icon='CONSOLE')
+        text, icon, alert = status()
+        row = box.row()
+        row.alert = alert
+        row.scale_y = 1.25
+        row.label(text=text, icon=icon)
         if not _client or _state['phase'] == 'Error':
             box.operator('blender_assistant.connect', text='Connect / Reconnect')
         else:
@@ -576,7 +692,7 @@ class BLENDERASSISTANT_PT_Panel(bpy.types.Panel):
         for window in quota[:6]:
             minutes = window['minutes']
             duration = f'{minutes/1440:g}d' if minutes and minutes >= 1440 else f'{minutes/60:g}h' if minutes and minutes >= 60 else f'{minutes}m' if minutes else window['period']
-            label = f"{window['bucket']} {duration}: {window['remaining']}% left"
+            label = f"{window['bucket']} {duration}: {window['remaining']:g}% left"
             if hasattr(box, 'progress'):
                 box.progress(factor=window['remaining']/100, type='BAR', text=label)
             else:
@@ -584,7 +700,27 @@ class BLENDERASSISTANT_PT_Panel(bpy.types.Panel):
         if not quota:
             box.label(text='Plan allowance: unavailable')
 
-        layout.label(text='Adjust the running task' if _state['busy'] else 'Your prompt')
+        question = _state['question']
+        if question:
+            box = layout.box()
+            row = box.row()
+            row.alert = True
+            row.label(text=provider_name()+' asks:', icon='QUESTION')
+            lines(box, question['text'])
+            column = box.column(align=True)
+            column.scale_y = 1.3
+            for index, option in enumerate(question['options']):
+                icon = ('CHECKBOX_HLT' if index in question['picked'] else 'CHECKBOX_DEHLT') if question['multi'] else 'RIGHTARROW'
+                column.operator('blender_assistant.answer', text=option['label'], icon=icon).index = index
+            if question['multi'] and question['options']:
+                row = box.row()
+                row.enabled = bool(question['picked'])
+                row.operator('blender_assistant.answer', text='Send Selected', icon='CHECKMARK').index = -1
+            box.label(text='Other: type your own answer below', icon='GREASEPENCIL')
+        if question:
+            layout.label(text='Your answer')
+        else:
+            layout.label(text='Adjust the running task' if _state['busy'] else 'Your prompt')
         if hasattr(layout, 'textbox'):
             layout.textbox(value, 'prompt', initial_visible_lines=8,
                            placeholder='Write a prompt or a follow-up adjustment…')
@@ -594,7 +730,8 @@ class BLENDERASSISTANT_PT_Panel(bpy.types.Panel):
             entry.prop(value, 'prompt', text='')
         row = layout.row(align=True)
         row.scale_y = 1.3
-        row.operator('blender_assistant.send', text='Send Adjustment' if _state['busy'] else 'Send Prompt', icon='PLAY')
+        row.operator('blender_assistant.send', icon='PLAY', text='Send Answer' if question else
+                     'Send Adjustment' if _state['busy'] else 'Send Prompt')
         row.operator('blender_assistant.control', text='Paste', icon='PASTEDOWN').action = 'paste'
         layout.prop(value, 'include_scene')
         layout.prop(value, 'auto_apply')
@@ -662,7 +799,8 @@ class BLENDERASSISTANT_PT_TextPanel(bpy.types.Panel):
 
 
 CLASSES = (BLENDERASSISTANT_Preferences, BLENDERASSISTANT_Settings, BLENDERASSISTANT_OT_Connect,
-           BLENDERASSISTANT_OT_Send, BLENDERASSISTANT_OT_ApplyAction, BLENDERASSISTANT_OT_Control,
+           BLENDERASSISTANT_OT_Send, BLENDERASSISTANT_OT_ApplyAction, BLENDERASSISTANT_OT_Answer,
+           BLENDERASSISTANT_OT_Control,
            BLENDERASSISTANT_PT_Panel, BLENDERASSISTANT_PT_TextPanel)
 
 
