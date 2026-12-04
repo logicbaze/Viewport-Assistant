@@ -1,8 +1,9 @@
-"""Codex App Server stdio transport. This module has no Blender dependency."""
+"""Local assistant stdio transports. This module has no Blender dependency."""
 import json
 import os
 from pathlib import Path
 import queue
+import signal
 import subprocess
 import tempfile
 import threading
@@ -20,7 +21,7 @@ TOOLS = [
              required=['summary', 'code'], additionalProperties=False)),
 ]
 
-INSTRUCTIONS = '''You are Codex inside Blender. Work on the open Blender scene using
+INSTRUCTIONS = '''You are an AI assistant inside Blender. Work on the open Blender scene using
 blender_scene and blender_python. Use these client tools for scene reads and edits;
 do not use shell, external MCP, network, filesystem, or other application tools.
 The user is issuing commands from Blender. Fulfill the command with concrete bpy
@@ -82,14 +83,17 @@ class Client:
         self.log = None
         self.closed = False
 
+    def command(self):
+        return server_command(self.executable)
+
     def start(self):
-        self.log = tempfile.NamedTemporaryFile(prefix='blender-codex-', suffix='.log', delete=False)
+        self.log = tempfile.NamedTemporaryFile(prefix='blender-assistant-', suffix='.log', delete=False)
         env = os.environ.copy()
         env['PATH'] = str(Path(self.executable).parent)+os.pathsep+env.get('PATH', '')
-        self.process = subprocess.Popen(server_command(self.executable), cwd=self.cwd,
+        self.process = subprocess.Popen(self.command(), cwd=self.cwd,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=self.log, text=True, encoding='utf-8',
-                                        bufsize=1, env=env)
+                                        bufsize=1, env=env, start_new_session=(os.name == 'posix'))
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
@@ -116,7 +120,7 @@ class Client:
 
     def send(self, value):
         if self.closed or not self.process or self.process.poll() is not None:
-            raise RuntimeError('Codex connection is closed.')
+            raise RuntimeError('Assistant connection is closed.')
         self.process.stdin.write(json.dumps(value)+'\n')
         self.process.stdin.flush()
 
@@ -148,7 +152,7 @@ class Client:
                     waiting, self.pending = self.pending, {}
                     for callback, _, method in waiting.values():
                         if callback:
-                            callback(None, dict(message='Codex exited before '+method+' completed. Check the Codex executable and local configuration.'))
+                            callback(None, dict(message='Assistant exited before '+method+' completed. Check its executable and local configuration.'))
                 on_event(event)
         for rid, (callback, started, method) in list(self.pending.items()):
             if time.monotonic()-started > 90:
@@ -172,11 +176,23 @@ class Client:
                 try:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    process.terminate()
+                    if os.name == 'posix':
+                        try:
+                            os.killpg(process.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        process.terminate()
                     try:
                         process.wait(timeout=3)
                     except subprocess.TimeoutExpired:
-                        process.kill()
+                        if os.name == 'posix':
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        else:
+                            process.kill()
                         process.wait()
                 process.stdout.close()
                 if self.log:
@@ -186,3 +202,13 @@ class Client:
         elif self.log:
             self.log.close()
             Path(self.log.name).unlink(missing_ok=True)
+
+
+class ClaudeClient(Client):
+    def __init__(self, executable, cwd, python):
+        super().__init__(executable, cwd)
+        self.python = python
+
+    def command(self):
+        return [self.python, '-u', str(Path(__file__).with_name('claude_worker.py')),
+                '--claude', self.executable, '--cwd', self.cwd]

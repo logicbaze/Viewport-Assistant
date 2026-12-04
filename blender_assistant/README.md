@@ -1,0 +1,86 @@
+# Blender Assistant 2.0
+
+A Blender sidebar for **Codex** and **Claude Code**, using their locally installed
+CLI clients and existing sign-ins. Inference runs on the selected provider's
+servers; this is not an offline model runtime.
+
+## Use
+
+Open the 3D View sidebar (`N`) → **Assistant**, choose **Codex** or **Claude Code**,
+then connect. Enter a prompt in the multiline editor and click **Send Prompt**.
+While working, **Send Adjustment** updates the current task. Revised actions
+require review. Provider switching is disabled during an active task; finish or
+stop it before changing assistants.
+
+Scene Python actions wait for **Apply** or **Decline** by default. **Review Python**
+opens the proposed code in Blender's Text Editor, which also has an Assistant
+sidebar. Auto Apply is optional and runs generated Python with Blender's normal
+permissions. Keep review enabled for untrusted prompts. Undo can restore many
+scene changes; external Python effects are not guaranteed to be undoable.
+
+**Include Scene Context** sends a bounded summary of objects, selection, camera,
+and scene settings. It does not automatically upload the blend file. Only the
+selected backend receives prompts and scene data. Each provider has its own
+saved conversation ID and runtime transcript. Switching providers does not
+transfer the other provider's conversation.
+
+The header shows the selected provider, its actual reported model, sign-in plan
+when available, and reported allowance data. **Usage Details** shows token use.
+Missing provider allowance or token-balance fields are marked unavailable; Codex
+percentages are never displayed as Claude allowance, and no exact remaining-token
+balance is invented. Claude token totals cover the current conversation since
+connecting; reconnecting resets that counter.
+
+## Install
+
+Install `blender-assistant-2.0.0.zip` using Preferences → Add-ons → Install from
+Disk. Enable **Blender Assistant**. This replaces **Codex for Blender**; migration
+on this Mac preserves its Codex conversation ID, prompt settings, and transcript.
+The legacy add-on files remain available but the old add-on is disabled.
+
+In add-on preferences set:
+
+- **Codex executable**: your installed `codex` executable. Sign in with `codex login`.
+- **Claude Code executable**: your installed `claude` executable. Sign in with
+  `claude auth login`.
+- **Python with Claude Agent SDK**: a Python environment with Anthropic's official
+  `claude-agent-sdk` package. Install with `python -m venv .venv-assistant`, then
+  `.venv-assistant/bin/python -m pip install claude-agent-sdk` (Windows uses
+  `Scripts/python.exe`). This is separate from Blender's bundled Python.
+- **Workspace**: an existing local project directory.
+
+Credentials stay managed by the CLIs and OS credential storage. The add-on does
+not request, copy, or save authentication tokens.
+
+## Scope
+
+This is a dedicated Blender assistant conversation per provider. It does not
+attach to another application's live chat. Chat transcripts remain in memory;
+**Open Full Conversation** copies the current provider's transcript into a Blender
+Text datablock, which becomes part of the blend if saved. Opening another blend
+disconnects the current backend to prevent a pending action reaching the wrong
+scene. Disconnecting stops only the add-on's local client processes.
+
+Scene and Python tools are shared between backends, including existing AI Scene
+Director and Modal Cloud Render operators. A paid cloud render or file overwrite
+requires an explicit user request. The Claude worker uses the official SDK with
+the installed Claude CLI; no permission-bypass flag is used.
+
+## Development and verification
+
+Build with `python3 blender_addon/build_assistant_addon.py`. The ZIP contains only
+the add-on source and guide, not either provider CLI or the SDK environment.
+Factory Blender tests cover reviewed/declined actions, scene-switch protection,
+provider isolation, mid-task adjustments, UI method compatibility and cleanup.
+Live integration tests run on an isolated factory cube and leave the user's open
+scene untouched.
+
+Verified on Blender 5.2.1 LTS with Codex CLI 0.162.1 and Claude Code 2.1.303
+using Claude Agent SDK 0.2.168. Both providers passed live streaming, reviewed
+scene edits, real token reporting and mid-task adjustments. Claude additionally
+passed conversation resume after reconnect and stopping a pending action without
+applying it.
+
+References: [Codex App Server](https://learn.chatgpt.com/docs/app-server),
+[Claude Agent SDK custom tools](https://code.claude.com/docs/en/agent-sdk/custom-tools),
+[Claude Code CLI](https://code.claude.com/docs/en/cli-reference).

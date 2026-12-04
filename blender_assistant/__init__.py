@@ -1,8 +1,8 @@
 bl_info = {
-    'name': 'Codex for Blender', 'author': 'AI Collaborator', 'version': (1, 1, 0),
+    'name': 'Blender Assistant', 'author': 'AI Collaborator', 'version': (2, 0, 0),
     'blender': (4, 1, 0), 'category': '3D View',
-    'location': 'View3D > Sidebar > Codex',
-    'description': 'Prompt Codex from Blender, review scene actions, and see model and plan usage',
+    'location': 'View3D > Sidebar > Assistant',
+    'description': 'Use Codex or Claude Code from Blender with streaming replies and reviewed scene actions',
 }
 
 import contextlib
@@ -23,9 +23,42 @@ _client = None
 _state = dict(phase='Disconnected', busy=False, ready=False, thread='', model='', plan='',
               quota={}, usage={}, messages=[], action=None, scene=None,
               turn='', notice='', refreshed=0, account_type='', steer_pending=0,
-              review_after_steer=False)
-_model_items = [('DEFAULT', 'Keep session model', 'Use the current Codex session model')]
+              review_after_steer=False, provider='CODEX')
+_model_items = [('DEFAULT', 'Keep session model', 'Use the current assistant session model')]
 _model_catalog = {}
+_histories = {'CODEX': [], 'CLAUDE': []}
+
+
+def provider_name():
+    return 'Claude' if _state['provider'] == 'CLAUDE' else 'Codex'
+
+
+def saved_thread(value):
+    key = 'claude_thread_id' if _state['provider'] == 'CLAUDE' else 'codex_thread_id'
+    return getattr(value, key, getattr(value, 'thread_id', '')) if value else ''
+
+
+def store_thread(value, thread):
+    if value:
+        key = 'claude_thread_id' if _state['provider'] == 'CLAUDE' else 'codex_thread_id'
+        setattr(value, key if hasattr(value, key) else 'thread_id', thread)
+
+
+def provider_changed(self, context):
+    global _model_items
+    if self.provider == _state['provider']:
+        return
+    if _state['busy']:
+        self.provider = _state['provider']
+        _state['notice'] = 'Finish or stop the active task before changing assistants.'
+        return
+    _histories[_state['provider']] = _state['messages']
+    disconnect()
+    _state.update(provider=self.provider, messages=_histories[self.provider], model='', plan='',
+                  quota={}, usage={}, notice='Click Connect to use '+provider_name()+'.')
+    self.model = 'DEFAULT'
+    _model_catalog.clear()
+    _model_items = [('DEFAULT', 'Keep session model', 'Use the current assistant session model')]
 
 
 def prefs():
@@ -34,7 +67,7 @@ def prefs():
 
 
 def settings():
-    return bpy.context.window_manager.codex_blender
+    return bpy.context.window_manager.blender_assistant
 
 
 def redraw():
@@ -84,7 +117,7 @@ def fail(error):
 
 def rpc(method, params=None, callback=None):
     if not _client:
-        raise RuntimeError('Connect to Codex first.')
+        raise RuntimeError('Connect to an assistant first.')
     return _client.request(method, params, callback)
 
 
@@ -92,7 +125,7 @@ def refreshed_quota(result, error):
     if error:
         _state['quota_error'] = error.get('message', 'Plan usage is unavailable')
     else:
-        _state.update(quota=result, refreshed=time.time(), quota_error='')
+        _state.update(quota=result, refreshed=time.time(), quota_error=result.get('unavailableReason', ''))
 
 
 def refresh_usage():
@@ -108,7 +141,7 @@ def loaded_models(result, error):
     for model in result.get('data', []):
         if not model.get('hidden'):
             _model_catalog[model['model']] = model
-    _model_items = [('DEFAULT', 'Keep session model', 'Use the current Codex session model')] + [
+    _model_items = [('DEFAULT', 'Keep session model', 'Use the current assistant session model')] + [
         (key, value['displayName'], value.get('description', '')) for key, value in _model_catalog.items()]
     if result.get('nextCursor'):
         rpc('model/list', {'cursor': result['nextCursor'], 'limit': 100}, loaded_models)
@@ -123,7 +156,7 @@ def thread_ready(result, error):
         settings().model = result['model']
     value = prefs()
     if value:
-        value.thread_id = _state['thread']
+        store_thread(value, _state['thread'])
         if not bpy.app.background:
             bpy.ops.wm.save_userpref()
     _state['notice'] = _state.pop('resume_warning', '') or 'Connected to your Blender conversation.'
@@ -134,7 +167,7 @@ def thread_resumed(result, error):
         # Codex does not persist an empty thread until its first turn. An empty
         # connection can therefore need a new ID after disconnecting.
         if prefs():
-            prefs().thread_id = ''
+            store_thread(prefs(), '')
         _state['resume_warning'] = 'Previous conversation was unavailable. Started a new Blender conversation.'
         open_thread(new=True)
         return
@@ -143,7 +176,7 @@ def thread_resumed(result, error):
 
 def open_thread(new=False):
     value = prefs()
-    saved = value.thread_id if value and not new else ''
+    saved = saved_thread(value) if value and not new else ''
     _state.update(phase='Opening conversation', busy=True, ready=False, action=None)
     params = dict(cwd=str(Path(bpy.path.abspath(value.workspace)).expanduser().resolve()) if value else str(Path.home()),
                   approvalPolicy='untrusted', sandbox='read-only', developerInstructions=protocol.INSTRUCTIONS)
@@ -159,12 +192,12 @@ def open_thread(new=False):
 
 def account_ready(result, error):
     if error:
-        fail(error.get('message', 'Could not read your Codex account.'))
+        fail(error.get('message', 'Could not read your '+provider_name()+' account.'))
         return
     account = result.get('account') or {}
     _state.update(account_type=account.get('type', ''), plan=account.get('planType') or '')
-    if account.get('type') not in {'chatgpt', 'chatgptAuthTokens'} and not account.get('planType'):
-        fail('Sign into Codex with ChatGPT first (codex login). This add-on uses your plan account.')
+    if not account or (_state['provider'] == 'CODEX' and account.get('type') not in {'chatgpt', 'chatgptAuthTokens'} and not account.get('planType')):
+        fail('Sign in first: claude auth login' if _state['provider'] == 'CLAUDE' else 'Sign into Codex with ChatGPT first: codex login')
         return
     rpc('model/list', {'limit': 100}, loaded_models)
     refresh_usage()
@@ -173,7 +206,7 @@ def account_ready(result, error):
 
 def initialized(result, error):
     if error:
-        fail(error.get('message', 'Codex initialization failed.'))
+        fail(error.get('message', provider_name()+' initialization failed.'))
         return
     _client.notify('initialized')
     rpc('account/read', callback=account_ready)
@@ -182,7 +215,7 @@ def initialized(result, error):
 def handle_event(event):
     method, params = event.get('method'), event.get('params') or {}
     if event.get('local') == 'disconnected':
-        fail('Codex disconnected. Reconnect to resume the conversation.')
+        fail(provider_name()+' disconnected. Reconnect to resume the conversation.')
         _state['action'] = None
         return
     if 'id' in event and method:
@@ -201,7 +234,7 @@ def handle_event(event):
                     _state['action'] = dict(id=event['id'], summary=args.get('summary', 'Blender action'), code=args['code'])
                     _state['phase'] = 'Review scene action'
                     if settings().auto_apply and not _state.get('review_after_steer'):
-                        bpy.ops.codex_blender.apply_action()
+                        bpy.ops.blender_assistant.apply_action()
             else:
                 _client.respond(event['id'], protocol.tool_result('Unknown Blender tool.', False))
         elif method in {'item/commandExecution/requestApproval', 'item/fileChange/requestApproval'}:
@@ -216,7 +249,7 @@ def handle_event(event):
         item = params.get('itemId')
         message = next((m for m in reversed(_state['messages']) if m.get('item') == item), None)
         if message is None:
-            add_message('Codex', '', item)
+            add_message(provider_name(), '', item)
             message = _state['messages'][-1]
         message['text'] = (message['text'] + params.get('delta', ''))[-100000:]
     elif method == 'item/completed' and params.get('item', {}).get('type') == 'agentMessage':
@@ -225,7 +258,7 @@ def handle_event(event):
         if existing:
             existing['text'] = item.get('text', existing['text'])
         else:
-            add_message('Codex', item.get('text', ''), item['id'])
+            add_message(provider_name(), item.get('text', ''), item['id'])
     elif method == 'turn/started':
         _state.update(turn=params['turn']['id'], busy=True, phase='Working')
     elif method == 'turn/completed':
@@ -249,9 +282,11 @@ def handle_event(event):
             payload['rateLimits'] = dict(payload.get('rateLimits') or {}, **update)
         _state['refreshed'] = time.time()
     elif method == 'model/rerouted':
-        _state.update(model=params.get('toModel', _state['model']), notice='Codex rerouted this turn: '+params.get('reason', ''))
+        _state.update(model=params.get('toModel', _state['model']), notice=provider_name()+' rerouted this turn: '+params.get('reason', ''))
+    elif method == 'assistant/model/updated':
+        _state['model'] = params['model']
     elif method == 'error':
-        _state['notice'] = (params.get('error') or {}).get('message', 'Codex reported an error.')
+        _state['notice'] = (params.get('error') or {}).get('message', provider_name()+' reported an error.')
 
 
 def pump():
@@ -290,52 +325,69 @@ def models(self, context):
     return _model_items
 
 
-class CODEXBLENDER_Preferences(bpy.types.AddonPreferences):
+class BLENDERASSISTANT_Preferences(bpy.types.AddonPreferences):
     bl_idname = __package__
     executable: bpy.props.StringProperty(name='Codex executable', subtype='FILE_PATH', default=shutil.which('codex') or '')
+    claude_executable: bpy.props.StringProperty(name='Claude Code executable', subtype='FILE_PATH', default=shutil.which('claude') or '')
+    claude_python: bpy.props.StringProperty(name='Python with Claude Agent SDK', subtype='FILE_PATH', default='')
     workspace: bpy.props.StringProperty(name='Workspace', subtype='DIR_PATH', default=str(Path.home()))
-    thread_id: bpy.props.StringProperty(name='Blender conversation ID', options={'HIDDEN'})
+    codex_thread_id: bpy.props.StringProperty(name='Codex conversation ID', options={'HIDDEN'})
+    claude_thread_id: bpy.props.StringProperty(name='Claude conversation ID', options={'HIDDEN'})
 
     def draw(self, context):
         self.layout.prop(self, 'executable')
+        self.layout.prop(self, 'claude_executable')
+        self.layout.prop(self, 'claude_python')
         self.layout.prop(self, 'workspace')
-        self.layout.label(text='Uses your Codex ChatGPT sign-in. Terminal setup: codex login')
-        self.layout.label(text='This add-on maintains its own persistent Blender conversation.')
+        self.layout.label(text='Sign in locally: codex login / claude auth login')
+        self.layout.label(text='Claude Python setup: python -m pip install claude-agent-sdk')
+        self.layout.label(text='Local CLI clients connect to their providers for inference.')
 
 
-class CODEXBLENDER_Settings(bpy.types.PropertyGroup):
+class BLENDERASSISTANT_Settings(bpy.types.PropertyGroup):
+    provider: bpy.props.EnumProperty(name='Assistant', items=[
+        ('CODEX', 'Codex', 'Use your local Codex CLI'),
+        ('CLAUDE', 'Claude Code', 'Use your local Claude Code CLI and sign-in')],
+        default='CODEX', update=provider_changed)
     prompt: bpy.props.StringProperty(name='Prompt', options={'SKIP_SAVE'})
     model: bpy.props.EnumProperty(name='Model', items=models)
     include_scene: bpy.props.BoolProperty(name='Include Scene Context', default=True, options={'SKIP_SAVE'},
         description='Send object names, transforms, selection, camera and scene settings with your prompt')
     auto_apply: bpy.props.BoolProperty(name='Auto Apply Scene Actions', default=False, options={'SKIP_SAVE'},
-        description='Run Codex Python actions without individual review, with Blender permissions')
+        description='Run assistant Python actions without individual review, with Blender permissions')
     history_lines: bpy.props.IntProperty(name='Reply Lines', default=18, min=6, max=60)
     show_usage: bpy.props.BoolProperty(name='Usage Details', default=False, options={'SKIP_SAVE'})
 
 
-class CODEXBLENDER_OT_Connect(bpy.types.Operator):
-    bl_idname = 'codex_blender.connect'
-    bl_label = 'Connect to Codex'
+class BLENDERASSISTANT_OT_Connect(bpy.types.Operator):
+    bl_idname = 'blender_assistant.connect'
+    bl_label = 'Connect Assistant'
 
     def execute(self, context):
         global _client, _model_items
         disconnect()
         settings().model = 'DEFAULT'
         _model_catalog.clear()
-        _model_items = [('DEFAULT', 'Keep session model', 'Use the current Codex session model')]
+        _model_items = [('DEFAULT', 'Keep session model', 'Use the current assistant session model')]
         value = prefs()
-        executable = bpy.path.abspath(value.executable) if value else shutil.which('codex')
+        claude = _state['provider'] == 'CLAUDE'
+        executable = bpy.path.abspath(value.claude_executable if claude else value.executable) if value else shutil.which('claude' if claude else 'codex')
         cwd = bpy.path.abspath(value.workspace) if value else str(Path.home())
         try:
             if not executable or not Path(executable).is_file():
-                raise ValueError('Choose the installed Codex executable in add-on preferences.')
+                raise ValueError('Choose the installed '+provider_name()+' executable in add-on preferences.')
             if not Path(cwd).is_dir():
                 raise ValueError('Choose an existing workspace in add-on preferences.')
             _state.update(phase='Connecting', busy=True, notice='', model='', usage={}, quota={})
-            _client = protocol.Client(executable, cwd)
+            if claude:
+                python = bpy.path.abspath(value.claude_python) if value else ''
+                if not Path(python).is_file():
+                    raise ValueError('Choose Python with the Claude Agent SDK in add-on preferences.')
+                _client = protocol.ClaudeClient(executable, cwd, python)
+            else:
+                _client = protocol.Client(executable, cwd)
             _client.start()
-            rpc('initialize', dict(clientInfo=dict(name='codex_blender', title='Codex for Blender', version='1.1.0'),
+            rpc('initialize', dict(clientInfo=dict(name='blender_assistant', title='Blender Assistant', version='2.0.0'),
                                    capabilities=dict(experimentalApi=True)), initialized)
             bpy.app.timers.register(pump, first_interval=.1, persistent=True)
         except Exception as exc:
@@ -346,8 +398,8 @@ class CODEXBLENDER_OT_Connect(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class CODEXBLENDER_OT_Send(bpy.types.Operator):
-    bl_idname = 'codex_blender.send'
+class BLENDERASSISTANT_OT_Send(bpy.types.Operator):
+    bl_idname = 'blender_assistant.send'
     bl_label = 'Send Prompt'
 
     @classmethod
@@ -424,8 +476,8 @@ class CODEXBLENDER_OT_Send(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class CODEXBLENDER_OT_ApplyAction(bpy.types.Operator):
-    bl_idname = 'codex_blender.apply_action'
+class BLENDERASSISTANT_OT_ApplyAction(bpy.types.Operator):
+    bl_idname = 'blender_assistant.apply_action'
     bl_label = 'Apply Blender Action'
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -438,9 +490,9 @@ class CODEXBLENDER_OT_ApplyAction(bpy.types.Operator):
         try:
             if context.scene != _state['scene']:
                 raise RuntimeError('The active scene changed. Return to the scene that sent the prompt.')
-            namespace = dict(bpy=bpy, __name__='__blender_codex_action__')
+            namespace = dict(bpy=bpy, __name__='__blender_assistant_action__')
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                exec(compile(action['code'], '<Codex Blender action>', 'exec'), namespace)
+                exec(compile(action['code'], '<Blender Assistant action>', 'exec'), namespace)
             context.view_layer.update()
             success = True
         except Exception:
@@ -451,9 +503,9 @@ class CODEXBLENDER_OT_ApplyAction(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class CODEXBLENDER_OT_Control(bpy.types.Operator):
-    bl_idname = 'codex_blender.control'
-    bl_label = 'Codex Control'
+class BLENDERASSISTANT_OT_Control(bpy.types.Operator):
+    bl_idname = 'blender_assistant.control'
+    bl_label = 'Assistant Control'
     action: bpy.props.EnumProperty(items=[(key, key.title(), '') for key in
         ['disconnect', 'refresh', 'stop', 'new', 'decline', 'code', 'transcript', 'paste']])
 
@@ -474,7 +526,7 @@ class CODEXBLENDER_OT_Control(bpy.types.Operator):
         elif self.action == 'paste':
             settings().prompt = context.window_manager.clipboard
         elif self.action in {'code', 'transcript'}:
-            name = 'Codex Proposed Action.py' if self.action == 'code' else 'Codex Conversation.txt'
+            name = 'Assistant Proposed Action.py' if self.action == 'code' else 'Assistant Conversation.txt'
             content = _state['action']['code'] if self.action == 'code' and _state['action'] else transcript()
             text = bpy.data.texts.get(name) or bpy.data.texts.new(name)
             text.clear()
@@ -497,21 +549,24 @@ def lines(layout, text, width=None):
             layout.label(text=line)
 
 
-class CODEXBLENDER_PT_Panel(bpy.types.Panel):
-    bl_label = 'Codex for Blender'
-    bl_idname = 'CODEXBLENDER_PT_panel'
+class BLENDERASSISTANT_PT_Panel(bpy.types.Panel):
+    bl_label = 'Blender Assistant'
+    bl_idname = 'BLENDERASSISTANT_PT_panel'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = 'Codex'
+    bl_category = 'Assistant'
 
     def draw(self, context):
         layout, value = self.layout, settings()
+        row = layout.row()
+        row.enabled = not _state['busy']
+        row.prop(value, 'provider')
         box = layout.box()
         box.label(text=_state['phase'], icon='CONSOLE')
         if not _client or _state['phase'] == 'Error':
-            box.operator('codex_blender.connect', text='Connect / Reconnect')
+            box.operator('blender_assistant.connect', text='Connect / Reconnect')
         else:
-            box.operator('codex_blender.control', text='Disconnect').action = 'disconnect'
+            box.operator('blender_assistant.control', text='Disconnect').action = 'disconnect'
         row = box.row()
         row.enabled = not _state['busy']
         row.prop(value, 'model')
@@ -539,14 +594,14 @@ class CODEXBLENDER_PT_Panel(bpy.types.Panel):
             entry.prop(value, 'prompt', text='')
         row = layout.row(align=True)
         row.scale_y = 1.3
-        row.operator('codex_blender.send', text='Send Adjustment' if _state['busy'] else 'Send Prompt', icon='PLAY')
-        row.operator('codex_blender.control', text='Paste', icon='PASTEDOWN').action = 'paste'
+        row.operator('blender_assistant.send', text='Send Adjustment' if _state['busy'] else 'Send Prompt', icon='PLAY')
+        row.operator('blender_assistant.control', text='Paste', icon='PASTEDOWN').action = 'paste'
         layout.prop(value, 'include_scene')
         layout.prop(value, 'auto_apply')
         if _state['busy']:
             row = layout.row()
             row.enabled = bool(_state['turn'])
-            row.operator('codex_blender.control', text='Stop', icon='CANCEL').action = 'stop'
+            row.operator('blender_assistant.control', text='Stop', icon='CANCEL').action = 'stop'
         action = _state['action']
         if action:
             box = layout.box()
@@ -555,9 +610,9 @@ class CODEXBLENDER_PT_Panel(bpy.types.Panel):
             box.label(text='Runs Python with Blender permissions')
             row = box.row(align=True)
             row.enabled = not bool(_state.get('steer_pending'))
-            row.operator('codex_blender.apply_action', text='Apply', icon='CHECKMARK')
-            row.operator('codex_blender.control', text='Decline', icon='CANCEL').action = 'decline'
-            box.operator('codex_blender.control', text='Review Python').action = 'code'
+            row.operator('blender_assistant.apply_action', text='Apply', icon='CHECKMARK')
+            row.operator('blender_assistant.control', text='Decline', icon='CANCEL').action = 'decline'
+            box.operator('blender_assistant.control', text='Review Python').action = 'code'
         if _state['messages']:
             box = layout.box()
             rendered = []
@@ -567,54 +622,54 @@ class CODEXBLENDER_PT_Panel(bpy.types.Panel):
                     rendered.extend(textwrap.wrap(paragraph, width=wrap_width(context)) or [''])
             for line in rendered[-value.history_lines:]:
                 box.label(text=line)
-            box.operator('codex_blender.control', text='Open Full Conversation', icon='TEXT').action = 'transcript'
+            box.operator('blender_assistant.control', text='Open Full Conversation', icon='TEXT').action = 'transcript'
         box = layout.box()
         box.prop(value, 'show_usage', text='Usage Details', icon='INFO')
         if value.show_usage:
-            lines(box, 'Exact plan tokens left: not provided by Codex')
+            lines(box, 'Exact plan tokens left: not provided by '+provider_name())
             for window in quota[:6]:
                 if window['resets']:
                     box.label(text=window['bucket']+' resets '+datetime.fromtimestamp(window['resets']).strftime('%b %d, %I:%M %p'))
             usage = _state['usage']
             if usage:
-                box.label(text=f"Conversation tokens used: {usage.get('total', {}).get('totalTokens', 0):,}")
-                box.label(text=f"Last request tokens: {usage.get('last', {}).get('totalTokens', 0):,}")
+                box.label(text=f"{usage.get('totalLabel', 'Conversation tokens used')}: {usage.get('total', {}).get('totalTokens', 0):,}")
+                box.label(text=f"{usage.get('lastLabel', 'Last request tokens')}: {usage.get('last', {}).get('totalTokens', 0):,}")
                 if usage.get('modelContextWindow'):
                     box.label(text=f"Context window: {usage['modelContextWindow']:,} tokens")
             if _state.get('refreshed'):
                 box.label(text='Checked '+datetime.fromtimestamp(_state['refreshed']).strftime('%I:%M:%S %p'))
             row = box.row()
             row.enabled = _client is not None
-            row.operator('codex_blender.control', text='Refresh Allowance', icon='FILE_REFRESH').action = 'refresh'
+            row.operator('blender_assistant.control', text='Refresh Allowance', icon='FILE_REFRESH').action = 'refresh'
             if _state.get('quota_error'):
                 lines(box, _state['quota_error'])
         if _state['notice'] and _state['notice'] != 'Connected to your Blender conversation.':
             lines(layout, _state['notice'])
         row = layout.row()
         row.enabled = _client is not None and not _state['busy']
-        row.operator('codex_blender.control', text='New Blender Conversation').action = 'new'
+        row.operator('blender_assistant.control', text='New Blender Conversation').action = 'new'
 
 
-class CODEXBLENDER_PT_TextPanel(bpy.types.Panel):
-    bl_label = 'Codex for Blender'
-    bl_idname = 'CODEXBLENDER_PT_text_panel'
+class BLENDERASSISTANT_PT_TextPanel(bpy.types.Panel):
+    bl_label = 'Blender Assistant'
+    bl_idname = 'BLENDERASSISTANT_PT_text_panel'
     bl_space_type = 'TEXT_EDITOR'
     bl_region_type = 'UI'
-    bl_category = 'Codex'
+    bl_category = 'Assistant'
 
     def draw(self, context):
-        CODEXBLENDER_PT_Panel.draw(self, context)
+        BLENDERASSISTANT_PT_Panel.draw(self, context)
 
 
-CLASSES = (CODEXBLENDER_Preferences, CODEXBLENDER_Settings, CODEXBLENDER_OT_Connect,
-           CODEXBLENDER_OT_Send, CODEXBLENDER_OT_ApplyAction, CODEXBLENDER_OT_Control,
-           CODEXBLENDER_PT_Panel, CODEXBLENDER_PT_TextPanel)
+CLASSES = (BLENDERASSISTANT_Preferences, BLENDERASSISTANT_Settings, BLENDERASSISTANT_OT_Connect,
+           BLENDERASSISTANT_OT_Send, BLENDERASSISTANT_OT_ApplyAction, BLENDERASSISTANT_OT_Control,
+           BLENDERASSISTANT_PT_Panel, BLENDERASSISTANT_PT_TextPanel)
 
 
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
-    bpy.types.WindowManager.codex_blender = bpy.props.PointerProperty(type=CODEXBLENDER_Settings)
+    bpy.types.WindowManager.blender_assistant = bpy.props.PointerProperty(type=BLENDERASSISTANT_Settings)
     bpy.app.handlers.load_pre.append(stop_for_load)
     if hasattr(bpy.app.handlers, 'exit_pre'):
         bpy.app.handlers.exit_pre.append(stop_for_load)
@@ -625,6 +680,6 @@ def unregister():
     for handlers in (bpy.app.handlers.load_pre, getattr(bpy.app.handlers, 'exit_pre', [])):
         if stop_for_load in handlers:
             handlers.remove(stop_for_load)
-    del bpy.types.WindowManager.codex_blender
+    del bpy.types.WindowManager.blender_assistant
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
